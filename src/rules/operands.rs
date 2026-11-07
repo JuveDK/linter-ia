@@ -1,0 +1,370 @@
+use crate::LintIssue;
+use crate::parser::{ParsedLine, Operand};
+use super::LintRule;
+
+pub const ERR_OPERAND_SIZE_MISMATCH: u16 = 0x0030;
+pub const ERR_AMBIGUOUS_MEMORY_SIZE: u16 = 0x0031;
+pub const ERR_MISSING_DIRECTION_FLAG_CLEAR: u16 = 0x0032;
+pub const ERR_UNALIGNED_RIP_RELATIVE_DATA: u16 = 0x0033;
+pub const ERR_RAW_BYTES_INSIDE_CODE_SECTION: u16 = 0x0034;
+pub const ERR_SELF_MODIFYING_CODE_RISK: u16 = 0x0035;
+pub const ERR_NULL_POINTER_DEREFERENCE: u16 = 0x0036;
+pub const ERR_MISALIGNED_MEMORY_ACCESS: u16 = 0x0037;
+pub const ERR_INVALID_SEGMENT_OVERRIDE: u16 = 0x0038;
+pub const ERR_RIP_RELATIVE_INDEX_FORBIDDEN: u16 = 0x0039;
+pub const ERR_EXCESSIVE_DISPLACEMENT: u16 = 0x003A;
+
+pub struct OperandsAndPointersGroupRule;
+
+fn get_reg_size(reg: &str) -> u32 {
+    let r = reg.to_ascii_lowercase();
+    match r.as_str() {
+        "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "rsp" |
+        "r8" | "r9" | "r10" | "r11" | "r12" | "r13" | "r14" | "r15" => 64,
+        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" |
+        "r8d" | "r9d" | "r10d" | "r11d" | "r12d" | "r13d" | "r14d" | "r15d" => 32,
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp" |
+        "r8w" | "r9w" | "r10w" | "r11w" | "r12w" | "r13w" | "r14w" | "r15w" => 16,
+        "al" | "ah" | "bl" | "bh" | "cl" | "ch" | "dl" | "dh" | "sil" | "dil" | "bpl" | "spl" |
+        "r8b" | "r9b" | "r10b" | "r11b" | "r12b" | "r13b" | "r14b" | "r15b" => 8,
+        "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5" | "xmm6" | "xmm7" |
+        "xmm8" | "xmm9" | "xmm10" | "xmm11" | "xmm12" | "xmm13" | "xmm14" | "xmm15" |
+        "xmm16" | "xmm17" | "xmm18" | "xmm19" | "xmm20" | "xmm21" | "xmm22" | "xmm23" |
+        "xmm24" | "xmm25" | "xmm26" | "xmm27" | "xmm28" | "xmm29" | "xmm30" | "xmm31" => 128,
+        "ymm0" | "ymm1" | "ymm2" | "ymm3" | "ymm4" | "ymm5" | "ymm6" | "ymm7" |
+        "ymm8" | "ymm9" | "ymm10" | "ymm11" | "ymm12" | "ymm13" | "ymm14" | "ymm15" |
+        "ymm16" | "ymm17" | "ymm18" | "ymm19" | "ymm20" | "ymm21" | "ymm22" | "ymm23" |
+        "ymm24" | "ymm25" | "ymm26" | "ymm27" | "ymm28" | "ymm29" | "ymm30" | "ymm31" => 256,
+        "zmm0" | "zmm1" | "zmm2" | "zmm3" | "zmm4" | "zmm5" | "zmm6" | "zmm7" |
+        "zmm8" | "zmm9" | "zmm10" | "zmm11" | "zmm12" | "zmm13" | "zmm14" | "zmm15" |
+        "zmm16" | "zmm17" | "zmm18" | "zmm19" | "zmm20" | "zmm21" | "zmm22" | "zmm23" |
+        "zmm24" | "zmm25" | "zmm26" | "zmm27" | "zmm28" | "zmm29" | "zmm30" | "zmm31" => 512,
+        _ => 0,
+    }
+}
+
+fn get_mem_size_prefix(mem: &str) -> u32 {
+    let m = mem.to_ascii_lowercase();
+    if m.contains("byte") {
+        8
+    } else if m.contains("word") && !m.contains("dword") && !m.contains("qword") && !m.contains("xmmword") && !m.contains("ymmword") && !m.contains("zmmword") {
+        16
+    } else if m.contains("dword") {
+        32
+    } else if m.contains("qword") {
+        64
+    } else if m.contains("xmmword") || m.contains("oword") {
+        128
+    } else if m.contains("ymmword") || m.contains("yword") {
+        256
+    } else if m.contains("zmmword") || m.contains("zword") {
+        512
+    } else {
+        0
+    }
+}
+
+impl LintRule for OperandsAndPointersGroupRule {
+    fn check(&self, file_id: u32, lines: &[ParsedLine]) -> Vec<LintIssue> {
+        let mut issues = Vec::new();
+        let mut has_cld = false;
+        let mut in_code_section = false;
+
+        for line in lines {
+            match line {
+                ParsedLine::Directive { name, args, .. } => {
+                    let d = name.to_ascii_lowercase();
+                    let args_str = args.join(" ").to_ascii_lowercase();
+                    if d.contains(".text") || d.contains("code") || args_str.contains(".text") || args_str.contains("code") {
+                        in_code_section = true;
+                    } else if d.contains(".data") || d.contains(".bss") || d.contains(".rdata")
+                        || args_str.contains(".data") || args_str.contains(".bss") || args_str.contains(".rdata") {
+                        in_code_section = false;
+                    }
+                }
+                ParsedLine::Label { .. } => {
+                    has_cld = false; // Resetear cld en cada nueva etiqueta de función
+                }
+                ParsedLine::Instruction(inst) => {
+                    let mn = inst.mnemonic.to_ascii_lowercase();
+
+                    if mn == "cld" {
+                        has_cld = true;
+                    }
+
+                    // 0x0032: MissingDirectionFlagClear (cld) para movsb, stosb, lodsb, scasb
+                    if (mn == "movsb" || mn == "movsd" || mn == "movsq" || mn == "stosb" || mn == "stosq" || mn == "lodsb") && !has_cld {
+                        issues.push(LintIssue::new(
+                            file_id,
+                            inst.line,
+                            inst.offset,
+                            ERR_MISSING_DIRECTION_FLAG_CLEAR,
+                            2, // Advertencia
+                        ));
+                    }
+
+                    // 0x0034: RawBytesInsideCodeSection (db, dw, dd dentro de sección .text)
+                    if (mn == "db" || mn == "dw" || mn == "dd" || mn == "dq") && in_code_section {
+                        issues.push(LintIssue::new(
+                            file_id,
+                            inst.line,
+                            inst.offset,
+                            ERR_RAW_BYTES_INSIDE_CODE_SECTION,
+                            2,
+                        ));
+                    }
+
+                    // 0x0037: MisalignedMemoryAccess con instrucciones SIMD alineadas
+                    let is_aligned_simd_inst = matches!(mn.as_str(), "movaps" | "movapd" | "movdqa" | "vmovaps" | "vmovapd" | "vmovdqa");
+                    if is_aligned_simd_inst {
+                        for op in &inst.operands {
+                            if let Operand::Mem(m) = op {
+                                let m_lower = m.to_ascii_lowercase();
+                                let mut is_aligned = false;
+                                if m_lower.contains("rsp") || m_lower.contains("rbp") {
+                                    let mut num_found = false;
+                                    for token in m_lower.split(&['+', '-', ' ', '*', '[', ']'][..]) {
+                                        let t = token.trim();
+                                        if t.is_empty() || t == "rsp" || t == "rbp" || t == "dword" || t == "qword" || t == "xmmword" || t == "ptr" { continue; }
+                                        let parsed = if let Some(stripped) = t.strip_prefix("0x") {
+                                            u64::from_str_radix(stripped, 16).ok()
+                                        } else if let Some(stripped) = t.strip_suffix('h') {
+                                            u64::from_str_radix(stripped, 16).ok()
+                                        } else {
+                                            t.parse::<u64>().ok()
+                                        };
+                                        if let Some(val) = parsed {
+                                            num_found = true;
+                                            if val % 16 == 0 {
+                                                is_aligned = true;
+                                            }
+                                        }
+                                    }
+                                    if !num_found {
+                                        is_aligned = true;
+                                    }
+                                } else {
+                                    // Direcciones que no sean de pila no se presumen desalineadas a menos que tengan un offset impar explícito
+                                    let mut odd_offset = false;
+                                    for token in m_lower.split(&['+', '-', ' ', '*', '[', ']'][..]) {
+                                        let t = token.trim();
+                                        if let Ok(val) = t.parse::<u64>()
+                                            && val % 16 != 0 {
+                                                odd_offset = true;
+                                            }
+                                    }
+                                    if !odd_offset {
+                                        is_aligned = true;
+                                    }
+                                }
+
+                                if !is_aligned {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_MISALIGNED_MEMORY_ACCESS,
+                                        2,
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Chequear operandos
+                    for op in &inst.operands {
+                        if let Operand::Mem(m) = op {
+                            let m_lower = m.to_ascii_lowercase();
+
+                            // 0x0036: NullPointerDereference [0]
+                            let inside_brackets = if let Some(start_idx) = m_lower.find('[') {
+                                if let Some(end_idx) = m_lower.rfind(']') {
+                                    m_lower[start_idx + 1..end_idx].trim()
+                                } else {
+                                    m_lower.trim()
+                                }
+                            } else {
+                                m_lower.trim()
+                            };
+
+                            if inside_brackets == "0" || inside_brackets == "0x0" || inside_brackets == "0h" {
+                                issues.push(LintIssue::new(
+                                    file_id,
+                                    inst.line,
+                                    inst.offset,
+                                    ERR_NULL_POINTER_DEREFERENCE,
+                                    1, // Error
+                                ));
+                            }
+
+                            // 0x0038: InvalidSegmentOverride (ds:, es:)
+                            if m_lower.contains("ds:") || m_lower.contains("es:") {
+                                issues.push(LintIssue::new(
+                                    file_id,
+                                    inst.line,
+                                    inst.offset,
+                                    ERR_INVALID_SEGMENT_OVERRIDE,
+                                    1,
+                                ));
+                            }
+
+                            // 0x0035: SelfModifyingCodeRisk (escritura en sección de código o memoria apuntada por rip)
+                            if in_code_section && (m_lower.contains("rip") || m_lower.contains("rel")) && matches!(mn.as_str(), "mov" | "stos" | "stosb" | "stosd" | "stosq")
+                                && let Some(Operand::Mem(_)) = inst.operands.first() {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_SELF_MODIFYING_CODE_RISK,
+                                        1,
+                                    ));
+                                }
+
+                            // 0x0033: UnalignedRipRelativeData
+                            // Acceso relativo a RIP / rel sobre datos que no garantizan alineación natural
+                            if (m_lower.contains("rel") || m_lower.contains("rip")) && !m_lower.contains("align") {
+                                for token in m_lower.split(&['+', '-', ' ', '*', '[', ']'][..]) {
+                                    let t = token.trim();
+                                    if let Ok(disp) = t.parse::<u64>()
+                                        && disp > 0 && disp % 8 != 0 {
+                                            issues.push(LintIssue::new(
+                                                file_id,
+                                                inst.line,
+                                                inst.offset,
+                                                ERR_UNALIGNED_RIP_RELATIVE_DATA,
+                                                2, // Advertencia
+                                            ));
+                                            break;
+                                        }
+                                }
+                            }
+
+                            // 0x0039: RipRelativeIndexForbidden [rel rax + rcx]
+                            // En x86_64 el direccionamiento RIP no admite registro de índice
+                            if m_lower.contains("rel") || m_lower.contains("rip") {
+                                let has_index_reg = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"].iter().any(|&r| {
+                                    m_lower.split(&['+', '-', '*', ' ', '[', ']'][..]).any(|tok| tok.trim() == r)
+                                });
+                                if has_index_reg {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_RIP_RELATIVE_INDEX_FORBIDDEN,
+                                        1,
+                                    ));
+                                }
+                            }
+
+                            // 0x003A: ExcessiveDisplacement (> 32-bit displacement)
+                            for token in m_lower.split(&['+', '-', ' ', '*', '[', ']'][..]) {
+                                let t = token.trim();
+                                if t.is_empty() { continue; }
+                                let parsed = if let Some(stripped) = t.strip_prefix("0x") {
+                                    u64::from_str_radix(stripped, 16).ok().map(|v| v as i64)
+                                } else if let Some(stripped) = t.strip_suffix('h') {
+                                    u64::from_str_radix(stripped, 16).ok().map(|v| v as i64)
+                                } else {
+                                    t.parse::<i64>().ok()
+                                };
+                                if let Some(val) = parsed
+                                    && (!(-0x80000000..=0x7FFFFFFF).contains(&val)) {
+                                        issues.push(LintIssue::new(
+                                            file_id,
+                                            inst.line,
+                                            inst.offset,
+                                            ERR_EXCESSIVE_DISPLACEMENT,
+                                            1,
+                                        ));
+                                        break;
+                                    }
+                            }
+                        }
+                    }
+
+                    // 0x0030: OperandSizeMismatch & 0x0031: AmbiguousMemorySize
+                    if inst.operands.len() == 2 {
+                        // Caso 1: Reg vs Reg
+                        if let (Operand::Reg(r1), Operand::Reg(r2)) = (&inst.operands[0], &inst.operands[1]) {
+                            let s1 = get_reg_size(r1);
+                            let s2 = get_reg_size(r2);
+                            if s1 != 0 && s2 != 0 && s1 != s2
+                                && !mn.starts_with("movzx") && !mn.starts_with("movsx") && mn != "movsxd" {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_OPERAND_SIZE_MISMATCH,
+                                        1,
+                                    ));
+                                }
+                        }
+
+                        // Caso 2: Reg vs Mem con size prefix explícito
+                        if let (Operand::Reg(r), Operand::Mem(m)) = (&inst.operands[0], &inst.operands[1]) {
+                            let r_size = get_reg_size(r);
+                            let m_size = get_mem_size_prefix(m);
+                            if r_size != 0 && m_size != 0 && r_size != m_size
+                                && !mn.starts_with("movzx") && !mn.starts_with("movsx") && mn != "movsxd" {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_OPERAND_SIZE_MISMATCH,
+                                        1,
+                                    ));
+                                }
+                        }
+
+                        // Caso 3: Mem vs Reg con size prefix explícito
+                        if let (Operand::Mem(m), Operand::Reg(r)) = (&inst.operands[0], &inst.operands[1]) {
+                            let m_size = get_mem_size_prefix(m);
+                            let r_size = get_reg_size(r);
+                            if m_size != 0 && r_size != 0 && m_size != r_size {
+                                issues.push(LintIssue::new(
+                                    file_id,
+                                    inst.line,
+                                    inst.offset,
+                                    ERR_OPERAND_SIZE_MISMATCH,
+                                    1,
+                                ));
+                            }
+                        }
+
+                        // Ambiguous memory size: mov [rax], 1 sin 'byte', 'dword', 'qword'
+                        if let (Operand::Mem(m), Operand::Imm(_)) = (&inst.operands[0], &inst.operands[1]) {
+                            let has_size = get_mem_size_prefix(m) != 0;
+                            if !has_size {
+                                issues.push(LintIssue::new(
+                                    file_id,
+                                    inst.line,
+                                    inst.offset,
+                                    ERR_AMBIGUOUS_MEMORY_SIZE,
+                                    1,
+                                ));
+                            }
+                        }
+                    }
+
+                    // Ambiguous memory size para operaciones unarias con memoria: inc [rax], dec [rax], not [rax]
+                    if inst.operands.len() == 1 && matches!(mn.as_str(), "inc" | "dec" | "not" | "neg")
+                        && let Operand::Mem(m) = &inst.operands[0] {
+                            let has_size = get_mem_size_prefix(m) != 0;
+                            if !has_size {
+                                issues.push(LintIssue::new(
+                                    file_id,
+                                    inst.line,
+                                    inst.offset,
+                                    ERR_AMBIGUOUS_MEMORY_SIZE,
+                                    1,
+                                ));
+                            }
+                        }
+                }
+            }
+        }
+
+        issues
+    }
+}

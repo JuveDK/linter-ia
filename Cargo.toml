@@ -1,0 +1,20 @@
+[package]
+name = "asmlint"
+version = "0.1.0"
+edition = "2024"
+authors = ["JDK <Juvenal Hernández Córdova>"]
+description = "Ultra-fast Pure Rust ASM Linter with Zero-Copy MEMORIAx SHM integration and SIMD acceleration"
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_Security"
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,8 @@
+# Rust & Build Artifacts
+/target
+asmlint.exe
+*.7z
+*.zip
+
+# Agent Local Ephemeral
+.agents/
