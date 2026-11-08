@@ -21,4 +21,5 @@ pub enum ParsedLine<'a> {
     Instruction(Instruction<'a>),
     Label { name: &'a str, line: u32, offset: u32 },
     Directive { name: &'a str, args: Vec<&'a str>, line: u32, offset: u32 },
+    Comment { text: &'a str, line: u32, offset: u32 },
 }

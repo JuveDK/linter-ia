@@ -12,6 +12,8 @@ pub const ERR_JUMP_TO_NEXT_INSTRUCTION: u16 = 0x0025;
 pub const ERR_INVERTED_BRANCH_CONDITION: u16 = 0x0026;
 pub const ERR_REDUNDANT_COMPARISON: u16 = 0x0027;
 pub const ERR_CMP_SAME_REGISTER: u16 = 0x0028;
+pub const WARN_RAW_SYSCALL_INVOCATION: u16 = 0x0029;
+pub const WARN_UNPRODUCTIVE_SPIN_LOOP: u16 = 0x004F;
 
 pub struct ControlFlowGroupRule;
 
@@ -23,16 +25,23 @@ impl LintRule for ControlFlowGroupRule {
         let mut prev_operands: Vec<String> = Vec::new();
         let mut after_unconditional = false;
         let mut last_label: Option<String> = None;
+        let mut last_label_line_offset: Option<(u32, u32)> = None;
         let mut had_conditional_escape = false;
+        let mut loop_has_pause = false;
+        let mut loop_has_memory_or_state_change = false;
 
         for (idx, line) in lines.iter().enumerate() {
             match line {
-                ParsedLine::Label { name, .. } => {
+                ParsedLine::Label { name, line: l, offset: o } => {
                     after_unconditional = false;
                     had_conditional_escape = false;
+                    loop_has_pause = false;
+                    loop_has_memory_or_state_change = false;
                     last_label = Some(name.to_ascii_lowercase());
+                    last_label_line_offset = Some((*l, *o));
                 }
-                ParsedLine::Directive { .. } => {}
+                ParsedLine::Directive { name, .. } => { if name.contains("if") || name.contains("else") || name.contains("endif") { after_unconditional = false; } }
+                ParsedLine::Comment { .. } => {}
                 ParsedLine::Instruction(inst) => {
                     let mn = inst.mnemonic.to_ascii_lowercase();
 
@@ -55,6 +64,17 @@ impl LintRule for ControlFlowGroupRule {
                             inst.offset,
                             ERR_LOOP_INSTRUCTION_DEPRECATION,
                             2,
+                        ));
+                    }
+
+                    // 0x0029: RawSyscallInvocation (syscall nativo directo en modo usuario Windows sin wrapper ntdll)
+                    if mn == "syscall" || mn == "sysenter" {
+                        issues.push(LintIssue::new(
+                            file_id,
+                            inst.line,
+                            inst.offset,
+                            WARN_RAW_SYSCALL_INVOCATION,
+                            2, // Advertencia crítica de portabilidad Win64
                         ));
                     }
 
@@ -99,6 +119,7 @@ impl LintRule for ControlFlowGroupRule {
                             let alters_flags = matches!(prev.as_str(),
                                 "cmp" | "test" | "sub" | "add" | "and" | "or" | "xor" | "inc" | "dec" | "shr" | "shl" | "sar" | "neg"
                                 | "bt" | "bts" | "btr" | "btc" | "bsf" | "bsr" | "tzcnt" | "lzcnt" | "popcnt" | "cmpxchg" | "xadd"
+                                | "ucomiss" | "vucomiss" | "ucomisd" | "vucomisd" | "comiss" | "vcomiss" | "comisd" | "vcomisd"
                             );
                             if !alters_flags {
                                 issues.push(LintIssue::new(
@@ -120,7 +141,20 @@ impl LintRule for ControlFlowGroupRule {
                             ));
                         }
 
-                        // 0x0021: SignedUnsignedMismatch (saltos con signo tras comparar punteros rel/memoria de 64 bits)
+                        // 0x004F: UnproductiveSpinLoop (bucle cerrado por salto condicional directo a la etiqueta sin pause ni I/O)
+                        if !loop_has_pause && !loop_has_memory_or_state_change
+                            && let Some(Operand::LabelRef(target)) = inst.operands.first()
+                                && last_label.as_ref().map(|l| l.eq_ignore_ascii_case(target)).unwrap_or(false) {
+                                    if let Some((l, o)) = last_label_line_offset {
+                                        issues.push(LintIssue::new(
+                                            file_id,
+                                            l,
+                                            o,
+                                            WARN_UNPRODUCTIVE_SPIN_LOOP,
+                                            2, // Advertencia: bucle spin sin pause que quema CPU y destruye la ejecución fuera de orden
+                                        ));
+                                    }
+                                }
                         let is_signed_jump = matches!(mn.as_str(), "jg" | "jge" | "jl" | "jle");
                         if is_signed_jump && prev_operands.iter().any(|op| op.contains("rel") || op.contains("offset")) {
                             issues.push(LintIssue::new(
@@ -162,6 +196,13 @@ impl LintRule for ControlFlowGroupRule {
                                     ));
                                 }
 
+                    if mn == "pause" {
+                        loop_has_pause = true;
+                    }
+                    if mn == "call" || matches!(mn.as_str(), "in" | "out" | "rdtsc" | "cpuid") || inst.operands.iter().any(|op| matches!(op, Operand::Mem(_))) {
+                        loop_has_memory_or_state_change = true;
+                    }
+
                     // 0x0024: InfiniteLoopDetected (jmp $ o jmp a la etiqueta inmediatamente anterior sin condición de salida)
                     if mn == "jmp" {
                         if let Some(Operand::LabelRef(target)) = inst.operands.first() {
@@ -174,7 +215,19 @@ impl LintRule for ControlFlowGroupRule {
                                     ERR_INFINITE_LOOP_DETECTED,
                                     2,
                                 ));
-                            }
+                            } else if had_conditional_escape && !loop_has_pause && !loop_has_memory_or_state_change
+                                && last_label.as_ref().map(|l| l.eq_ignore_ascii_case(target)).unwrap_or(false) {
+                                    // 0x004F: UnproductiveSpinLoop (bucle cerrado con escape condicional pero sin pause ni I/O ni memoria ni llamadas)
+                                    if let Some((l, o)) = last_label_line_offset {
+                                        issues.push(LintIssue::new(
+                                            file_id,
+                                            l,
+                                            o,
+                                            WARN_UNPRODUCTIVE_SPIN_LOOP,
+                                            2, // Advertencia de estrangulamiento de pipeline de CPU
+                                        ));
+                                    }
+                                }
                         }
                         after_unconditional = true;
                     } else { after_unconditional = mn == "ret"; }
@@ -195,3 +248,4 @@ impl LintRule for ControlFlowGroupRule {
         issues
     }
 }
+

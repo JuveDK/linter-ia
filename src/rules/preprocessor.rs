@@ -136,6 +136,7 @@ impl LintRule for PreprocessorGroupRule {
                         }
                     }
                 }
+                ParsedLine::Comment { .. } => {}
             }
         }
 

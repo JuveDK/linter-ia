@@ -7,6 +7,7 @@ pub const ERR_MISSING_READ_BARRIER: u16 = 0x0051;
 pub const ERR_DANGEROUS_LOCK_PREFIX: u16 = 0x0052;
 pub const ERR_ATOMIC_RMW_WITHOUT_LOCK: u16 = 0x0053;
 pub const ERR_SPINLOCK_WITHOUT_PAUSE: u16 = 0x0054;
+pub const ERR_LOCK_PREFIX_ON_STACK_MEMORY: u16 = 0x0055;
 
 const VALID_LOCK_MNEMONICS: &[&str] = &[
     "add", "adc", "and", "btc", "btr", "bts", "cmpxchg", "cmpxchg8b", "cmpxchg16b",
@@ -27,11 +28,19 @@ impl LintRule for ConcurrencyGroupRule {
 
         let mut pending_sfence_line: Option<(u32, u32)> = None;
         let mut pending_read_barrier_line: Option<(u32, u32)> = None;
+        let mut stack_pointer_regs = std::collections::HashSet::new();
+        stack_pointer_regs.insert("rsp".to_string());
+        stack_pointer_regs.insert("rbp".to_string());
 
         for line in lines {
             match line {
                 ParsedLine::Label { name, line: l, offset: o } => {
                     let n = name.to_ascii_lowercase();
+                    if !name.starts_with('.') {
+                        stack_pointer_regs.clear();
+                        stack_pointer_regs.insert("rsp".to_string());
+                        stack_pointer_regs.insert("rbp".to_string());
+                    }
                     if n.contains("spin") || n.contains("wait") || n.contains("lock") || n.contains("retry") {
                         in_spin_loop = true;
                         spin_loop_has_pause = false;
@@ -41,19 +50,44 @@ impl LintRule for ConcurrencyGroupRule {
                     }
                 }
                 ParsedLine::Directive { .. } => {}
+                ParsedLine::Comment { .. } => {}
                 ParsedLine::Instruction(inst) => {
                     let mn = inst.mnemonic.to_ascii_lowercase();
+
+                    // Rastrear alias de registros que copian rsp o rbp (ej: mov rbx, rsp)
+                    if mn == "mov" && inst.operands.len() >= 2 {
+                        if let (Operand::Reg(dst), Operand::Reg(src)) = (&inst.operands[0], &inst.operands[1]) {
+                            let src_can = crate::tracker::canonical_reg_name(src);
+                            let dst_can = crate::tracker::canonical_reg_name(dst);
+                            if !src_can.is_empty() && stack_pointer_regs.contains(src_can) {
+                                stack_pointer_regs.insert(dst_can.to_string());
+                            } else if !dst_can.is_empty() && dst_can != "rsp" && dst_can != "rbp" {
+                                stack_pointer_regs.remove(dst_can);
+                            }
+                        } else if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                            let dst_can = crate::tracker::canonical_reg_name(dst);
+                            if !dst_can.is_empty() && dst_can != "rsp" && dst_can != "rbp" {
+                                stack_pointer_regs.remove(dst_can);
+                            }
+                        }
+                    } else if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                        let dst_can = crate::tracker::canonical_reg_name(dst);
+                        if !dst_can.is_empty() && dst_can != "rsp" && dst_can != "rbp"
+                            && matches!(mn.as_str(), "add" | "sub" | "xor" | "and" | "or" | "pop" | "lea") {
+                            stack_pointer_regs.remove(dst_can);
+                        }
+                    }
 
                     if mn == "pause" {
                         spin_loop_has_pause = true;
                     }
 
-                    if mn == "sfence" || mn == "mfence" {
-                        pending_sfence_line = None;
-                    }
-
                     if mn == "lfence" {
                         pending_read_barrier_line = None;
+                    }
+
+                    if mn == "sfence" || mn == "mfence" {
+                        pending_sfence_line = None;
                     }
 
                     // 0x0052: DangerousLockPrefix
@@ -82,6 +116,26 @@ impl LintRule for ConcurrencyGroupRule {
                                 ERR_DANGEROUS_LOCK_PREFIX,
                                 1, // Error de hardware: genera Invalid Opcode Exception (#UD)
                             ));
+                        }
+
+                        // 0x0055: LockPrefixOnStackMemory (penalización severa de bus y anti-patrón de silicio: lock sobre [rsp]/[rbp] o registros alias de pila)
+                        for op in &inst.operands {
+                            if let Operand::Mem(m) = op {
+                                let m_low = m.to_ascii_lowercase();
+                                let is_stack_access = stack_pointer_regs.iter().any(|r| {
+                                    m_low.split(&['+', '-', '*', ' ', ':', '[', ']'][..]).any(|tok| tok.trim() == r)
+                                });
+                                if is_stack_access {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_LOCK_PREFIX_ON_STACK_MEMORY,
+                                        2, // Advertencia crítica de arquitectura
+                                    ));
+                                    break;
+                                }
+                            }
                         }
                     }
 

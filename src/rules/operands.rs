@@ -1,5 +1,6 @@
 use crate::LintIssue;
 use crate::parser::{ParsedLine, Operand};
+use crate::tracker::{canonical_reg_name, parse_stack_offset};
 use super::LintRule;
 
 pub const ERR_OPERAND_SIZE_MISMATCH: u16 = 0x0030;
@@ -13,6 +14,8 @@ pub const ERR_MISALIGNED_MEMORY_ACCESS: u16 = 0x0037;
 pub const ERR_INVALID_SEGMENT_OVERRIDE: u16 = 0x0038;
 pub const ERR_RIP_RELATIVE_INDEX_FORBIDDEN: u16 = 0x0039;
 pub const ERR_EXCESSIVE_DISPLACEMENT: u16 = 0x003A;
+pub const ERR_STRIDED_SCATTER_OVERHEAD: u16 = 0x003B;
+pub const ERR_ZEROED_POINTER_DEREFERENCE: u16 = 0x003C;
 
 pub struct OperandsAndPointersGroupRule;
 
@@ -45,19 +48,27 @@ fn get_reg_size(reg: &str) -> u32 {
 
 fn get_mem_size_prefix(mem: &str) -> u32 {
     let m = mem.to_ascii_lowercase();
-    if m.contains("byte") {
+    // Extraer tokens fuera de los corchetes para detectar prefijos como 'byte ptr [rax]'
+    // y no confundir con identificadores de variables como [bytes_written]
+    let prefix_part = if let Some(idx) = m.find('[') {
+        &m[..idx]
+    } else {
+        &m[..]
+    };
+
+    if prefix_part.contains("byte") {
         8
-    } else if m.contains("word") && !m.contains("dword") && !m.contains("qword") && !m.contains("xmmword") && !m.contains("ymmword") && !m.contains("zmmword") {
+    } else if prefix_part.contains("word") && !prefix_part.contains("dword") && !prefix_part.contains("qword") && !prefix_part.contains("xmmword") && !prefix_part.contains("ymmword") && !prefix_part.contains("zmmword") {
         16
-    } else if m.contains("dword") {
+    } else if prefix_part.contains("dword") {
         32
-    } else if m.contains("qword") {
+    } else if prefix_part.contains("qword") {
         64
-    } else if m.contains("xmmword") || m.contains("oword") {
+    } else if prefix_part.contains("xmmword") || prefix_part.contains("oword") {
         128
-    } else if m.contains("ymmword") || m.contains("yword") {
+    } else if prefix_part.contains("ymmword") || prefix_part.contains("yword") {
         256
-    } else if m.contains("zmmword") || m.contains("zword") {
+    } else if prefix_part.contains("zmmword") || prefix_part.contains("zword") {
         512
     } else {
         0
@@ -69,6 +80,10 @@ impl LintRule for OperandsAndPointersGroupRule {
         let mut issues = Vec::new();
         let mut has_cld = false;
         let mut in_code_section = false;
+        let mut in_loop = false;
+        let mut seen_prefetch_recently = 0;
+        let mut zeroed_regs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut zeroed_stack_slots: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
         for line in lines {
             match line {
@@ -82,11 +97,77 @@ impl LintRule for OperandsAndPointersGroupRule {
                         in_code_section = false;
                     }
                 }
-                ParsedLine::Label { .. } => {
-                    has_cld = false; // Resetear cld en cada nueva etiqueta de función
+                ParsedLine::Comment { .. } => {}
+                ParsedLine::Label { name, .. } => {
+                    if !name.starts_with('.') {
+                        has_cld = false;
+                        zeroed_regs.clear();
+                        zeroed_stack_slots.clear();
+                    }
+                    let n = name.to_ascii_lowercase();
+                    if n.contains("loop") || n.starts_with('.') {
+                        in_loop = true;
+                        seen_prefetch_recently = 0;
+                    } else {
+                        in_loop = false;
+                        seen_prefetch_recently = 0;
+                    }
                 }
                 ParsedLine::Instruction(inst) => {
                     let mn = inst.mnemonic.to_ascii_lowercase();
+                    if mn.starts_with("prefetch") {
+                        seen_prefetch_recently = 8;
+                    } else if seen_prefetch_recently > 0 {
+                        seen_prefetch_recently -= 1;
+                    }
+
+                    // 0x003B: StridedScatterOverhead (> 4096 bytes stride sin prefetch en bucle)
+                    if in_loop && seen_prefetch_recently == 0 {
+                        for op in &inst.operands {
+                            if let Operand::Mem(m) = op {
+                                let m_low = m.to_ascii_lowercase();
+                                let has_large_stride = if let Some(bracket_idx) = m_low.find('[') {
+                                    let inner = &m_low[bracket_idx+1..m_low.find(']').unwrap_or(m_low.len())];
+                                    let mut has_big = false;
+                                    for part in inner.split(&['+', '-'][..]) {
+                                        let p = part.trim();
+                                        if let Some(star_pos) = p.find('*') {
+                                            let scale_str = p[star_pos+1..].trim();
+                                            if let Ok(scale) = scale_str.parse::<u64>() {
+                                                if scale >= 4096 {
+                                                    has_big = true;
+                                                }
+                                            }
+                                        }
+                                        // Verificar si hay desplazamiento directo > 4096 en bucle
+                                        if p.starts_with("0x") || p.starts_with("0X") {
+                                            if let Ok(v) = u64::from_str_radix(&p[2..], 16) {
+                                                if v >= 4096 { has_big = true; }
+                                            }
+                                        } else if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
+                                            if let Ok(v) = p.parse::<u64>() {
+                                                if v >= 4096 { has_big = true; }
+                                            }
+                                        }
+                                    }
+                                    has_big
+                                } else {
+                                    false
+                                };
+
+                                if has_large_stride {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_STRIDED_SCATTER_OVERHEAD,
+                                        2, // Warn de rendimiento
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
 
                     if mn == "cld" {
                         has_cld = true;
@@ -198,6 +279,25 @@ impl LintRule for OperandsAndPointersGroupRule {
                                 ));
                             }
 
+                            // 0x003C: ZeroedPointerDereference [rcx] o [gs:rcx+...] donde rcx fue puesto a 0
+                            for z_reg in &zeroed_regs {
+                                let has_zero_base = inside_brackets.split(&['+', '-', '*', ' ', ':', '\t'][..])
+                                    .any(|token| {
+                                        let t = token.trim();
+                                        t == z_reg || canonical_reg_name(t) == z_reg.as_str()
+                                    });
+                                if has_zero_base {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_ZEROED_POINTER_DEREFERENCE,
+                                        1, // Error crítico
+                                    ));
+                                    break;
+                                }
+                            }
+
                             // 0x0038: InvalidSegmentOverride (ds:, es:)
                             if m_lower.contains("ds:") || m_lower.contains("es:") {
                                 issues.push(LintIssue::new(
@@ -209,8 +309,8 @@ impl LintRule for OperandsAndPointersGroupRule {
                                 ));
                             }
 
-                            // 0x0035: SelfModifyingCodeRisk (escritura en sección de código o memoria apuntada por rip)
-                            if in_code_section && (m_lower.contains("rip") || m_lower.contains("rel")) && matches!(mn.as_str(), "mov" | "stos" | "stosb" | "stosd" | "stosq")
+                            // 0x0035: SelfModifyingCodeRisk (escritura directa en memoria apuntada por el puntero de instrucción rip)
+                            if (m_lower.contains("rip") || m_lower.contains("eip")) && matches!(mn.as_str(), "mov" | "stos" | "stosb" | "stosd" | "stosq")
                                 && let Some(Operand::Mem(_)) = inst.operands.first() {
                                     issues.push(LintIssue::new(
                                         file_id,
@@ -289,7 +389,11 @@ impl LintRule for OperandsAndPointersGroupRule {
                         if let (Operand::Reg(r1), Operand::Reg(r2)) = (&inst.operands[0], &inst.operands[1]) {
                             let s1 = get_reg_size(r1);
                             let s2 = get_reg_size(r2);
+                            let is_shift_with_cl = matches!(mn.as_str(), "shl" | "shr" | "sar" | "sal" | "rol" | "ror" | "rcl" | "rcr") && r2.eq_ignore_ascii_case("cl");
+                            let is_conversion = mn.starts_with("cvtt") || mn.starts_with("cvt") || mn.starts_with("vcvt");
                             if s1 != 0 && s2 != 0 && s1 != s2
+                                && !is_shift_with_cl
+                                && !is_conversion
                                 && !mn.starts_with("movzx") && !mn.starts_with("movsx") && mn != "movsxd" {
                                     issues.push(LintIssue::new(
                                         file_id,
@@ -361,6 +465,74 @@ impl LintRule for OperandsAndPointersGroupRule {
                                 ));
                             }
                         }
+
+                    // Rastreo de puesta a cero de registros: xor reg, reg / mov reg, 0
+                    if mn == "xor" && inst.operands.len() == 2 {
+                        if let (Operand::Reg(r1), Operand::Reg(r2)) = (&inst.operands[0], &inst.operands[1]) {
+                            let can1 = canonical_reg_name(r1);
+                            let can2 = canonical_reg_name(r2);
+                            if !can1.is_empty() && can1 == can2 {
+                                zeroed_regs.insert(can1.to_string());
+                            }
+                        }
+                    } else if mn == "mov" && inst.operands.len() == 2 {
+                        // Escritura en pila: mov [rsp + off], reg / mov [rsp + off], 0
+                        if let (Operand::Mem(m), src_op) = (&inst.operands[0], &inst.operands[1]) {
+                            if let Some((_, off)) = parse_stack_offset(m) {
+                                match src_op {
+                                    Operand::Imm(0) => {
+                                        zeroed_stack_slots.insert(off);
+                                    }
+                                    Operand::Reg(r) => {
+                                        let can = canonical_reg_name(r);
+                                        if !can.is_empty() && zeroed_regs.contains(can) {
+                                            zeroed_stack_slots.insert(off);
+                                        } else {
+                                            zeroed_stack_slots.remove(&off);
+                                        }
+                                    }
+                                    _ => {
+                                        zeroed_stack_slots.remove(&off);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Lectura de pila a registro: mov reg, [rsp + off]
+                        if let (Operand::Reg(r), Operand::Mem(m)) = (&inst.operands[0], &inst.operands[1]) {
+                            let can = canonical_reg_name(r);
+                            if !can.is_empty() {
+                                if let Some((_, off)) = parse_stack_offset(m) {
+                                    if zeroed_stack_slots.contains(&off) {
+                                        zeroed_regs.insert(can.to_string());
+                                    } else {
+                                        zeroed_regs.remove(can);
+                                    }
+                                } else {
+                                    zeroed_regs.remove(can);
+                                }
+                            }
+                        } else if let (Operand::Reg(r), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1]) {
+                            let can = canonical_reg_name(r);
+                            if !can.is_empty() {
+                                if *val == 0 {
+                                    zeroed_regs.insert(can.to_string());
+                                } else {
+                                    zeroed_regs.remove(can);
+                                }
+                            }
+                        } else if let Some(Operand::Reg(r)) = inst.operands.first() {
+                            let can = canonical_reg_name(r);
+                            if !can.is_empty() {
+                                zeroed_regs.remove(can);
+                            }
+                        }
+                    } else if let Some(Operand::Reg(r)) = inst.operands.first() {
+                        let can = canonical_reg_name(r);
+                        if !can.is_empty() && matches!(mn.as_str(), "add" | "sub" | "inc" | "dec" | "lea" | "pop" | "imul" | "mul" | "and" | "or") {
+                            zeroed_regs.remove(can);
+                        }
+                    }
                 }
             }
         }

@@ -6,6 +6,7 @@ pub mod rules;
 pub mod simplifier;
 pub mod snippets;
 pub mod output;
+pub mod adversarial;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -14,6 +14,10 @@ pub const ERR_XMM_FALSE_DEPENDENCY: u16 = 0x0048;
 pub const ERR_BROKEN_MACRO_FUSION: u16 = 0x0049;
 pub const ERR_UNALIGNED_LOOP_HEADER: u16 = 0x004A;
 pub const ERR_CACHE_POLLUTION_ON_BULK_WRITE: u16 = 0x004B;
+pub const ERR_REDUNDANT_RELOAD_AFTER_FALLTHROUGH: u16 = 0x004C;
+pub const ERR_MACRO_FUSION_HAZARD: u16 = 0x004D;
+pub const WARN_DEAD_STACK_ALLOCATION: u16 = 0x004E;
+pub const WARN_HEAVY_MICROCODE_SERIALIZATION: u16 = 0x0056;
 
 pub struct MicroarchitectureGroupRule;
 
@@ -32,11 +36,28 @@ impl LintRule for MicroarchitectureGroupRule {
 
         let mut last_directive_was_align = false;
         let mut loop_label_pos: Option<(String, u32, u32)> = None;
+        let mut last_mov_reg_source: Option<(String, String, u32, u32)> = None;
+        let mut passed_label_since_mov: bool = false;
+        let mut label_distance_from_mov: usize = 0;
+        let mut intermediate_inst_between_cmp_jcc: Option<(String, u32, u32)> = None;
+
+        // Rastreo de asignación de pila muerta (Dead Stack Allocation)
+        let mut in_function = false;
+        let mut func_has_call = false;
+        let mut func_has_stack_mem_access = false;
+        let mut dead_stack_alloc: Option<(u32, u32)> = None;
 
         for line in lines {
             match line {
+                ParsedLine::Comment { .. } => {}
                 ParsedLine::Label { name, line: l, offset: o } => {
                     let n = name.to_ascii_lowercase();
+                    if !name.starts_with('.') {
+                        in_function = true;
+                        func_has_call = false;
+                        func_has_stack_mem_access = false;
+                        dead_stack_alloc = None;
+                    }
                     // Solo advertir si es un loop real de entrada y no está alineado
                     if (n.starts_with(".loop") || n.contains("loop")) && !n.contains("exit") && !n.contains("end") && !last_directive_was_align {
                         issues.push(LintIssue::new(
@@ -49,6 +70,10 @@ impl LintRule for MicroarchitectureGroupRule {
                     }
                     loop_label_pos = Some((n, *l, *o));
                     last_directive_was_align = false;
+                    if last_mov_reg_source.is_some() {
+                        passed_label_since_mov = true;
+                        label_distance_from_mov = 0;
+                    }
                 }
                 ParsedLine::Directive { name, args, .. } => {
                     let d = name.to_ascii_lowercase();
@@ -61,8 +86,9 @@ impl LintRule for MicroarchitectureGroupRule {
                     last_directive_was_align = false;
                     let mn = inst.mnemonic.to_ascii_lowercase();
 
-                    // 0x004B: CachePollutionOnBulkWrite (bucle con mov en vez de vmovntdq)
-                    if (mn == "mov" || mn == "vmovdqu") && inst.operands.iter().any(|op| matches!(op, Operand::Mem(_)))
+                    // 0x004B: CachePollutionOnBulkWrite (escritura en bucle con mov/vmovdqu en vez de streaming store no-temporal vmovntdq)
+                    // Solo alertar si el operando DESTINO [0] es memoria (escritura). Las lecturas con vmovdqu son óptimas y no contaminan como store-allocates.
+                    if (mn == "mov" || mn == "vmovdqu") && inst.operands.first().is_some_and(|op| matches!(op, Operand::Mem(_)))
                         && let Some((lbl, _, _)) = &loop_label_pos
                             && (lbl.contains("bulk") || lbl.contains("copy") || lbl.contains("fill")) {
                                 issues.push(LintIssue::new(
@@ -83,6 +109,52 @@ impl LintRule for MicroarchitectureGroupRule {
                             ERR_INEFFICIENT_STACK_FRAME,
                             2, // Warn
                         ));
+                    }
+
+                    // 0x0056: HeavyMicrocodeSerialization (pushf, popf, pusha, popa, salc, aad, aam)
+                    // Instrucciones de la era 8086/386 que fuerzan pipeline stall, rompen register renaming o son microcódigo lento
+                    if matches!(mn.as_str(), "pushf" | "pushfq" | "popf" | "popfq" | "pusha" | "popa" | "salc" | "aad" | "aam") {
+                        issues.push(LintIssue::new(
+                            file_id,
+                            inst.line,
+                            inst.offset,
+                            WARN_HEAVY_MICROCODE_SERIALIZATION,
+                            2, // Warn de silicio
+                        ));
+                    }
+
+                    // Rastrear operaciones de memoria y llamadas para DeadStackAllocation
+                    if mn == "call" {
+                        func_has_call = true;
+                    }
+                    for op in &inst.operands {
+                        if let Operand::Mem(m) = op {
+                            let m_low = m.to_ascii_lowercase();
+                            if m_low.contains("rsp") || m_low.contains("rbp") {
+                                func_has_stack_mem_access = true;
+                            }
+                        }
+                    }
+
+                    if mn == "sub" && inst.operands.len() >= 2
+                        && let (Operand::Reg(r), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1])
+                            && r.eq_ignore_ascii_case("rsp") && *val > 0 && dead_stack_alloc.is_none() {
+                                dead_stack_alloc = Some((inst.line, inst.offset));
+                            }
+
+                    if mn == "ret" {
+                        if in_function && !func_has_call && !func_has_stack_mem_access
+                            && let Some((alloc_line, alloc_offset)) = dead_stack_alloc.take() {
+                                issues.push(LintIssue::new(
+                                    file_id,
+                                    alloc_line,
+                                    alloc_offset,
+                                    WARN_DEAD_STACK_ALLOCATION,
+                                    2, // Advertencia: vueltas inútiles al RSP Engine y pila muerta
+                                ));
+                            }
+                        in_function = false;
+                        dead_stack_alloc = None;
                     }
 
                     // 0x0045: MultiByteNopOptimization
@@ -122,8 +194,10 @@ impl LintRule for MicroarchitectureGroupRule {
                         ymm_dirty = false;
                     }
 
-                    // 0x0047: MissingVZeroUpper al hacer call o ret
-                    if (mn == "call" || mn == "ret") && ymm_dirty {
+                    // 0x0047: MissingVZeroUpper al hacer ret (transición a funciones no-AVX o llamador desconocido)
+                    // NOTA DE SILICIO: En llamadas internas directas de silicio (call asm_dot_*) que usan y componen
+                    // registros vectoriales YMM a propósito, no se emite vzeroupper en call ya que destruiría los acumuladores YMM.
+                    if mn == "ret" && ymm_dirty {
                         issues.push(LintIssue::new(
                             file_id,
                             inst.line,
@@ -163,31 +237,91 @@ impl LintRule for MicroarchitectureGroupRule {
                                 ));
                             }
 
-                    // Macro-fusión: monitorear cmp/test y jcc
+                    // Macro-fusión de silicio: monitorear cmp/test y jcc
                     if mn == "cmp" || mn == "test" {
                         prev_cmp_test_line = Some((inst.line, inst.offset));
                         instructions_since_cmp = 0;
+                        intermediate_inst_between_cmp_jcc = None;
                     } else if mn.starts_with('j') && mn != "jmp" {
-                        // 0x0049: BrokenMacroFusion
-                        if instructions_since_cmp > 0 && instructions_since_cmp < 3
-                            && let Some((l, o)) = prev_cmp_test_line {
-                                issues.push(LintIssue::new(
-                                    file_id,
-                                    l,
-                                    o,
-                                    ERR_BROKEN_MACRO_FUSION,
-                                    3, // Nota de optimización
-                                ));
+                        if instructions_since_cmp > 0 {
+                            if let Some((l, o)) = prev_cmp_test_line {
+                                // 0x004D: MacroFusionHazard (instrucción no modificadora de flags como mov/lea interrumpiendo el par cmp+jcc)
+                                if let Some((ref inter_mn, inter_line, inter_offset)) = intermediate_inst_between_cmp_jcc {
+                                    if matches!(inter_mn.as_str(), "mov" | "lea" | "nop" | "movzx" | "movsx") {
+                                        issues.push(LintIssue::new(
+                                            file_id,
+                                            inter_line,
+                                            inter_offset,
+                                            ERR_MACRO_FUSION_HAZARD,
+                                            2, // Advertencia de degradación de ROB y decodificador
+                                        ));
+                                    }
+                                }
+                                // 0x0049: BrokenMacroFusion general
+                                if instructions_since_cmp < 3 {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        l,
+                                        o,
+                                        ERR_BROKEN_MACRO_FUSION,
+                                        3, // Nota de optimización
+                                    ));
+                                }
                             }
+                        }
                         prev_cmp_test_line = None;
                         instructions_since_cmp = 0;
+                        intermediate_inst_between_cmp_jcc = None;
                     } else {
                         if prev_cmp_test_line.is_some() {
                             instructions_since_cmp += 1;
+                            if intermediate_inst_between_cmp_jcc.is_none() {
+                                intermediate_inst_between_cmp_jcc = Some((mn.clone(), inst.line, inst.offset));
+                            }
                         }
                     }
 
-                    // 0x0040: RedundantMove (mov reg, reg)
+                    
+                    // 0x004C: RedundantReloadAfterFallthrough
+                    if passed_label_since_mov {
+                        label_distance_from_mov += 1;
+                    }
+                    if mn == "mov" && inst.operands.len() >= 2 {
+                        if let (Operand::Reg(d), src_op) = (&inst.operands[0], &inst.operands[1]) {
+                            let d_low = d.to_ascii_lowercase();
+                            let s_repr = match src_op {
+                                Operand::Reg(r) => format!("reg:{}", r.to_ascii_lowercase()),
+                                Operand::Mem(m) => format!("mem:{}", m.to_ascii_lowercase()),
+                                Operand::Imm(i) => format!("imm:{}", i),
+                                Operand::LabelRef(l) => format!("lbl:{}", l.to_ascii_lowercase()),
+                                _ => String::new(),
+                            };
+
+                            if passed_label_since_mov && label_distance_from_mov <= 4 {
+                                if let Some((prev_reg, prev_src, _prev_l, _prev_o)) = &last_mov_reg_source {
+                                    if prev_reg == &d_low && prev_src == &s_repr && !s_repr.is_empty() {
+                                        issues.push(LintIssue::new(
+                                            file_id,
+                                            inst.line,
+                                            inst.offset,
+                                            ERR_REDUNDANT_RELOAD_AFTER_FALLTHROUGH,
+                                            2, // Advertencia de registro desperdiciado
+                                        ));
+                                    }
+                                }
+                            }
+
+                            last_mov_reg_source = Some((d_low, s_repr, inst.line, inst.offset));
+                            passed_label_since_mov = false;
+                            label_distance_from_mov = 0;
+                        }
+                    } else if matches!(mn.as_str(), "call" | "ret" | "jmp") {
+                        last_mov_reg_source = None;
+                        passed_label_since_mov = false;
+                        label_distance_from_mov = 0;
+                    }
+
+// 0x0040: RedundantMove (mov reg, reg)
                     // NOTA DE SILICIO ANTI-BYPASS: En x86_64, `mov eax, eax` NO es redundante; es el idiom canónico de hardware para limpiar los 32 bits superiores de RAX en 1 ciclo
                     if mn == "mov" && inst.operands.len() == 2
                         && let (Operand::Reg(d), Operand::Reg(s)) = (&inst.operands[0], &inst.operands[1]) {

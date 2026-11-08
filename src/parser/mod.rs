@@ -114,9 +114,9 @@ impl<'a> Parser<'a> {
                     offset,
                 }))
             }
-            TokenKind::Comment(_) => {
+            TokenKind::Comment(text) => {
                 self.advance();
-                None
+                Some(ParsedLine::Comment { text, line: line_num, offset })
             }
             _ => {
                 self.advance();

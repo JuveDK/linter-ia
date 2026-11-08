@@ -26,12 +26,16 @@ pub fn write_issue_lin(out: &mut String, issue: &LintIssue) {
         0x0008 => "MissingFunctionEpilogue",
         0x0009 => "CalleeArgumentClobber",
         0x000A => "InvalidRetImmediate",
+        0x000B => "ExternalAbiBoundary",
+        0x000C => "IndirectCallAbiBoundary",
+        0x000D => "RedundantStackUnwind",
 
         0x001A => "UninitializedStackRead",
         0x001B => "StackFrameOutOfBounds",
         0x001C => "DanglingStackPointerReturn",
         0x001D => "VolatileVariableClobberedByCall",
         0x001E => "StackPointerDriftMisalignment",
+        0x001F => "CorruptedDynamicStackEpilogue",
 
         0x0010 => "UnclosedMacro",
         0x0011 => "UnclosedConditional",
@@ -51,6 +55,7 @@ pub fn write_issue_lin(out: &mut String, issue: &LintIssue) {
         0x0026 => "InvertedBranchCondition",
         0x0027 => "RedundantComparison",
         0x0028 => "CmpSameRegister",
+        0x0029 => "RawSyscallInvocation",
 
         0x0030 => "OperandSizeMismatch",
         0x0031 => "AmbiguousMemorySize",
@@ -63,6 +68,8 @@ pub fn write_issue_lin(out: &mut String, issue: &LintIssue) {
         0x0038 => "InvalidSegmentOverride",
         0x0039 => "RipRelativeIndexForbidden",
         0x003A => "ExcessiveDisplacement",
+        0x003B => "StridedScatterOverhead",
+        0x003C => "ZeroedPointerDereference",
 
         0x0040 => "RedundantMove",
         0x0041 => "SuboptimalZeroing",
@@ -76,12 +83,18 @@ pub fn write_issue_lin(out: &mut String, issue: &LintIssue) {
         0x0049 => "BrokenMacroFusion",
         0x004A => "UnalignedLoopHeader",
         0x004B => "CachePollutionOnBulkWrite",
+        0x004C => "RedundantReloadAfterFallthrough",
+        0x004D => "MacroFusionHazard",
+        0x004E => "DeadStackAllocation",
+        0x004F => "UnproductiveSpinLoop",
 
         0x0050 => "MissingMemoryFence",
         0x0051 => "MissingReadBarrier",
         0x0052 => "DangerousLockPrefix",
         0x0053 => "AtomicRmwWithoutLock",
         0x0054 => "SpinlockWithoutPause",
+        0x0055 => "LockPrefixOnStackMemory",
+        0x0056 => "HeavyMicrocodeSerialization",
 
         _ => "UnknownRule",
     };

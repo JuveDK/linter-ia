@@ -257,8 +257,11 @@ fn classify_ident(ident: &str) -> TokenKind<'_> {
         "neg" | "not" | "and" | "or" | "bswap" | "xchg" | "xadd" | "cmpxchg" | "cmpxchg8b" | "cmpxchg16b" |
         "cdqe" | "cqo" | "cbw" | "cwd" | "cdq" | "movsx" | "movsxd" | "movzx" |
         "enter" | "leave" | "pause" | "cld" | "std" |
+        "pushf" | "pushfq" | "popf" | "popfq" | "pusha" | "popa" | "salc" | "aad" | "aam" |
+        "cmpsb" | "cmpsw" | "cmpsd" | "cmpsq" | "scasb" | "scasw" | "scasd" | "scasq" |
         "movsb" | "movsw" | "movsd" | "movsq" | "stosb" | "stosw" | "stosd" | "stosq" | "lodsb" | "lodsw" | "lodsd" | "lodsq" |
         "movss" | "movaps" | "movups" | "movapd" | "movupd" | "movdqa" | "movdqu" | "cvtsi2ss" | "cvtsi2sd" |
+        "ucomiss" | "ucomisd" | "comiss" | "comisd" | "vucomiss" | "vucomisd" | "vcomiss" | "vcomisd" |
         "vmovups" | "vmovaps" | "vmovntdq" | "vzeroupper" | "vxorps" | "vmovdqu" | "vmovdqa" => {
             TokenKind::Instruction(ident)
         }

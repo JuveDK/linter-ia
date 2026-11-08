@@ -303,3 +303,22 @@ fn test_clean_canonical_code_zero_errors() {
     let lin_report = format_report_lin(&[]);
     assert_eq!(lin_report, "LINT:OK|0_ERRORS");
 }
+
+
+#[test]
+fn test_grupo_6_obsolete_microcode_and_unproductive_spin() {
+    let asm = r#"
+    section .text
+    poll_loop:
+        cmp eax, 1
+        jne poll_loop
+        pushfq
+        popfq
+        ret
+    "#;
+    let issues = lint_code(asm);
+    let error_codes: Vec<u16> = issues.iter().map(|i| i.error_code).collect();
+
+    assert!(error_codes.contains(&WARN_UNPRODUCTIVE_SPIN_LOOP), "Debe detectar UnproductiveSpinLoop");
+    assert!(error_codes.contains(&WARN_HEAVY_MICROCODE_SERIALIZATION), "Debe detectar HeavyMicrocodeSerialization");
+}
