@@ -42,10 +42,10 @@ el programa detonará violaciones de acceso de hardware (`0xC0000005`), fallos `
 El plugin oficial `asmlint-plugin` expone las siguientes 5 herramientas MCP JSON-RPC 2.0:
 
 ### A. `asmlint_scan`
-Escanea código ensamblador (archivo en disco o string directo en memoria):
+Escanea código ensamblador (archivo `.asm`, binario PE `.exe`/`.dll`, o string directo en memoria):
 ```json
 {
-  "file_path": "d:\\ruta\\al\\archivo.asm",
+  "file_path": "d:\\ruta\\al\\archivo.asm", // o "d:\\ruta\\al\\programa.exe"
   "format": "lin",
   "shm_sync": true
 }

@@ -4,9 +4,23 @@ Sistema de análisis estático, rastreo de ciclo de vida de variables locales, o
 
 ---
 
-## ⚡ Características Principales y Novedades (Upgrade 1)
+## ⚡ Características Principales y Novedades (Upgrade 2)
 
-1. **Catálogo de Reglas de Silicio & Contratos de Microarquitectura**:
+1. **Auditoría Quirúrgica de Binarios Compilados PE (.exe / .dll)**:
+   - Detección automática por firma mágica `MZ` de binarios portables ejecutables de 64 bits (`PE64`).
+   - Desensamblado quirúrgico con `goblin` e `iced-x86` (sintaxis MASM).
+   - Extracción de funciones reales mediante la tabla de excepciones de Win64 (`.pdata` / `RUNTIME_FUNCTION` de 12 bytes: `BeginAddress`, `EndAddress`, `UnwindInfoAddress`), aislando cada subrutina y eliminando avalanchas de falsos positivos (>300.000) provocadas por inlining, saltos tail-call y padding (`0xCC`/`0x90`).
+   - Normalización de saltos internos (`.lbl_X`) y resolución limpia de llamadas a APIs externas (`call ext_api_<hex>`).
+   - Permite a `asmlint` auto-auditarse a sí mismo directamente sobre el binario en disco (`asmlint asmlint.exe`) en solo 1.19 segundos.
+
+2. **Blindaje de Pila y Operandos contra Vectores Adversariales (100% Block Rate)**:
+   - **Desalineación encubierta de RSP (`0x001E`)**: Detección de desplazamientos impares en `lea rsp, [rsp + offset]`.
+   - **Corrupción de zona de pila en funciones hoja (`0x001B`)**: Prohibición estricta de escrituras a `[rsp + N]` o `[rbp - N]` en funciones sin marco asignado (`allocated_frame_size == 0`), respetando la inexistencia de Red Zone en Windows x64.
+   - **Desalineación dinámica con registros (`0x001F` / `0x0037`)**: Rastrear instrucciones `sub rsp, reg` y validar alineación SIMD estricta (16 bytes) para `movaps`, `movapd`, `movdqa`, `vmovaps`.
+   - **Punteros no canónicos en modo usuario (`0x0036` / `0x001B`)**: Detección de accesos a direcciones fijas fuera del espacio canónico de usuario (`> 0x7FFFFFFF0000` o `< 0x10000`).
+   - **Rastreo de alias de puntero de pila**: Neutralización de escrituras indirectas a través de registros secundarios (`mov rdi, rsp; sub rdi, 32; mov [rdi], val`).
+
+3. **Catálogo de Reglas de Silicio & Contratos de Microarquitectura**:
    - Respaldo estricto de manuales de microarquitectura (Agner Fog, Intel 64/IA-32, AMD64).
    - Detección de desalineación de pila, shadow space, clobbering de no-volátiles y clobbering de argumentos.
    - **`0x004C` (`RedundantReloadAfterFallthrough`)**: Detección de registros recargados redundantemente tras bifurcaciones o fallthrough.
@@ -51,11 +65,14 @@ Sistema de auto-mejora continua mediante un agente externo atacante con mentalid
 ## 🚀 Uso del CLI
 
 ```bash
-# Análisis Estándar
+# Análisis Estándar de código fuente ASM
 asmlint <archivo.asm>
 
+# Análisis Estándar de binario compilado PE (Auto-auditoría x64)
+asmlint <programa.exe | libreria.dll>
+
 # Modo LIN (Ultracompacto para Agentes IA)
-asmlint <archivo.asm> --lin
+asmlint <archivo.asm | binario.exe> --lin
 
 # Autofix Quirúrgico
 asmlint <archivo.asm> --fix

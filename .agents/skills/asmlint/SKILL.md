@@ -22,10 +22,11 @@ Esta habilidad permite a cualquier IA en Antigravity verificar matemáticamente 
 ## 🛠️ Herramientas MCP Disponibles
 
 1. **`asmlint_scan`**:
-   - Escanea un archivo `.asm` o un string de código fuente al vuelo.
+   - Escanea un archivo fuente `.asm`, un binario ejecutable PE (`.exe` o `.dll`), o un string de código fuente al vuelo.
+   - En binarios PE: extrae funciones aisladas mediante la tabla de excepciones `.pdata` de Win64 y analiza desensamblado nativo x64.
    - Aplica las reglas de silicio: Win64 ABI, ciclo de vida de variables en pila, directivas, saltos/flags, operandos, microarquitectura AVX/XMM, macro-fusión (0x004D), recargas tras fallthrough (0x004C), dispersión en saltos de página (0x003B) y concurrencia.
    - Parámetros:
-     - `file_path`: Ruta absoluta al archivo `.asm`.
+     - `file_path`: Ruta absoluta al archivo `.asm`, `.exe` o `.dll`.
      - `asm_code`: Código ensamblador en texto (si no hay archivo).
      - `format`: `'lin'` (por defecto, para ultra-ahorro de tokens IA) o `'text'`.
      - `shm_sync`: `true` para depositar diagnósticos en `Local\MEMORIAx_SHM`.
