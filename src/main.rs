@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use asmlint::parser::Parser;
 use asmlint::rules::RuleEngine;
+use asmlint::pe::PeDisasmLinter;
 use asmlint::simplifier::PeepholeOptimizer;
 use asmlint::snippets::{get_snippet, SNIPPETS};
 use asmlint::output::lin_format::format_report_lin;
@@ -14,9 +15,9 @@ use asmlint::adversarial::runner::AdversarialRunner;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
-        println!("ASMLint v0.1.0 - Linter Quirúrgico x64 de Silicio (Rust + MEMORIAx SHM)");
+        println!("ASMLint v0.1.0 - Super Linter Desensamblador x64 de Silicio (Rust + MEMORIAx SHM)");
         println!("Uso:");
-        println!("  asmlint <archivo.asm> [--lin] [--shm] [--simplify] [--fix]");
+        println!("  asmlint <archivo.asm | programa.exe | libreria.dll> [--lin] [--shm] [--simplify] [--fix]");
         println!("  asmlint snippet <nombre_snippet>");
         println!("  asmlint list-snippets");
         println!("  asmlint --adversarial [--rounds N]");
@@ -184,11 +185,25 @@ fn main() {
 
     let start = Instant::now();
 
-    let mut parser = Parser::new(&source);
-    let lines = parser.parse_all();
+    // Detección automática: ¿Es un binario PE ejecutable (.exe / .dll) o código fuente .asm?
+    let is_pe = PeDisasmLinter::is_pe_binary(&source);
 
-    let engine = RuleEngine::new_all_rules();
-    let issues = engine.analyze(1, &lines);
+    let (issues, parsed_lines_opt) = if is_pe {
+        let pe_linter = PeDisasmLinter::new();
+        match pe_linter.lint_pe_bytes(&source) {
+            Ok(pe_issues) => (pe_issues, None),
+            Err(e) => {
+                eprintln!("Error analizando binario PE '{}': {}", file_path, e);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let mut parser = Parser::new(&source);
+        let lines = parser.parse_all();
+        let engine = RuleEngine::new_all_rules();
+        let analyzed_issues = engine.analyze(1, &lines);
+        (analyzed_issues, Some(lines))
+    };
 
     let duration = start.elapsed();
 
@@ -259,21 +274,25 @@ fn main() {
     }
 
     if is_simplify_mode {
-        let optimizer = PeepholeOptimizer::new();
-        let suggestions = optimizer.optimize(&lines);
-        if is_lin_mode {
-            println!("SIMPLIFY:COUNT:{}[\n", suggestions.len());
-            for s in &suggestions {
-                println!("  L{}|{} -> {}|{}", s.line, s.original, s.replacement.replace('\n', "; "), s.performance_gain);
+        if let Some(lines) = &parsed_lines_opt {
+            let optimizer = PeepholeOptimizer::new();
+            let suggestions = optimizer.optimize(lines);
+            if is_lin_mode {
+                println!("SIMPLIFY:COUNT:{}[\n", suggestions.len());
+                for s in &suggestions {
+                    println!("  L{}|{} -> {}|{}", s.line, s.original, s.replacement.replace('\n', "; "), s.performance_gain);
+                }
+                println!("]");
+            } else {
+                println!("=== Sugerencias de Optimización Peephole ({}) ===", suggestions.len());
+                for s in &suggestions {
+                    println!("• Línea {}: '{}' -> '{}'", s.line, s.original, s.replacement);
+                    println!("  Ganancia: {}", s.performance_gain);
+                }
+                println!("==================================================");
             }
-            println!("]");
         } else {
-            println!("=== Sugerencias de Optimización Peephole ({}) ===", suggestions.len());
-            for s in &suggestions {
-                println!("• Línea {}: '{}' -> '{}'", s.line, s.original, s.replacement);
-                println!("  Ganancia: {}", s.performance_gain);
-            }
-            println!("==================================================");
+            eprintln!("Error: --simplify solo es aplicable sobre código fuente .asm, no sobre binarios compilados.");
         }
         return;
     }
