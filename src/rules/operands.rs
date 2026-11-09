@@ -84,6 +84,8 @@ impl LintRule for OperandsAndPointersGroupRule {
         let mut seen_prefetch_recently = 0;
         let mut zeroed_regs: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut zeroed_stack_slots: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut current_rsp_offset: i64 = 0;
+        let mut dynamic_rsp_aligned = false;
 
         for line in lines {
             match line {
@@ -103,6 +105,8 @@ impl LintRule for OperandsAndPointersGroupRule {
                         has_cld = false;
                         zeroed_regs.clear();
                         zeroed_stack_slots.clear();
+                        current_rsp_offset = 0;
+                        dynamic_rsp_aligned = false;
                     }
                     let n = name.to_ascii_lowercase();
                     if n.contains("loop") || n.starts_with('.') {
@@ -195,6 +199,37 @@ impl LintRule for OperandsAndPointersGroupRule {
                         ));
                     }
 
+                    // Rastrear desplazamientos de RSP para chequeo estricto de alineación SIMD (16 bytes)
+                    match mn.as_str() {
+                        "push" => { current_rsp_offset += 8; }
+                        "pop" => { current_rsp_offset -= 8; }
+                        "sub" | "add" => {
+                            if inst.operands.len() >= 2 {
+                                if let (Operand::Reg(r), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1]) {
+                                    if r.eq_ignore_ascii_case("rsp") {
+                                        if mn == "sub" { current_rsp_offset += *val; } else { current_rsp_offset -= *val; }
+                                    }
+                                } else if let (Operand::Reg(r), _) = (&inst.operands[0], &inst.operands[1]) {
+                                    if r.eq_ignore_ascii_case("rsp") {
+                                        // Modificación dinámica de RSP (sub rsp, reg): la alineación deja de ser estática
+                                        if !dynamic_rsp_aligned {
+                                            current_rsp_offset += 8; // Presumir impar/desalineado hasta prueba de 'and rsp, -16'
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "and" => {
+                            if inst.operands.len() >= 2
+                                && let (Operand::Reg(r), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1])
+                                && r.eq_ignore_ascii_case("rsp") && (*val == -16 || *val == 0xFFFFFFFFFFFFFFF0u64 as i64 || *val == 0xF0) {
+                                    dynamic_rsp_aligned = true;
+                                    current_rsp_offset = 0;
+                                }
+                        }
+                        _ => {}
+                    }
+
                     // 0x0037: MisalignedMemoryAccess con instrucciones SIMD alineadas
                     let is_aligned_simd_inst = matches!(mn.as_str(), "movaps" | "movapd" | "movdqa" | "vmovaps" | "vmovapd" | "vmovdqa");
                     if is_aligned_simd_inst {
@@ -216,13 +251,15 @@ impl LintRule for OperandsAndPointersGroupRule {
                                         };
                                         if let Some(val) = parsed {
                                             num_found = true;
-                                            if val % 16 == 0 {
+                                            if (val as i64 + current_rsp_offset) % 16 == 0 {
                                                 is_aligned = true;
                                             }
                                         }
                                     }
                                     if !num_found {
-                                        is_aligned = true;
+                                        if current_rsp_offset % 16 == 0 {
+                                            is_aligned = true;
+                                        }
                                     }
                                 } else {
                                     // Direcciones que no sean de pila no se presumen desalineadas a menos que tengan un offset impar explícito
@@ -269,6 +306,7 @@ impl LintRule for OperandsAndPointersGroupRule {
                                 m_lower.trim()
                             };
 
+                            // 0x0036: NullPointerDereference [0] o dirección fija no canónica en modo usuario
                             if inside_brackets == "0" || inside_brackets == "0x0" || inside_brackets == "0h" {
                                 issues.push(LintIssue::new(
                                     file_id,
@@ -277,6 +315,17 @@ impl LintRule for OperandsAndPointersGroupRule {
                                     ERR_NULL_POINTER_DEREFERENCE,
                                     1, // Error
                                 ));
+                            } else if let Ok(val) = u64::from_str_radix(inside_brackets.trim_start_matches("0x").trim_end_matches(['h', 'H']), 16) {
+                                // En Windows x64 user-mode, direcciones > 0x7FFFFFFF0000 o punteros canónicos fijos fuera de rango son inválidos
+                                if val > 0x00007FFFFFFF0000 || val < 0x10000 {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_NULL_POINTER_DEREFERENCE,
+                                        1, // Error
+                                    ));
+                                }
                             }
 
                             // 0x003C: ZeroedPointerDereference [rcx] o [gs:rcx+...] donde rcx fue puesto a 0

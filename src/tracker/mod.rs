@@ -93,8 +93,13 @@ pub fn parse_stack_offset(mem_str: &str) -> Option<(String, i64)> {
         &s[..]
     };
 
+    // Si inner es exactamente el registro (ej. [rsp] o [rbp]), el offset es 0
+    if inner.trim() == "rsp" || inner.trim() == "rbp" {
+        return Some((reg.to_string(), 0));
+    }
+
     // Buscar tokens numéricos con signo en inner
-    // Ej: "rsp + 28h", "rbp - 16", "rsp + rcx*8 + 32"
+    // Ej: "rsp + 28h", "rbp - 16", "rsp + rcx*8 + 32", "rsp+4"
     let mut total_offset: i64 = 0;
 
     // Tokenizar la expresión dentro de los corchetes separando por '+' y '-'
@@ -184,6 +189,8 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
         let mut last_lea_local_slot_in_rax = false;
         let mut has_dynamic_stack_alignment = false;
         let mut restored_rsp_from_rbp = false;
+        let mut stack_pointer_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut known_invalid_pointers: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut pending_preserves = std::collections::HashSet::new();
         let mut pending_pure_simd = false;
         let mut current_func_preserves: std::collections::HashSet<String>;
@@ -199,6 +206,10 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                         last_lea_local_slot_in_rax = false;
                         has_dynamic_stack_alignment = false;
                         restored_rsp_from_rbp = false;
+                        stack_pointer_aliases.clear();
+                        known_invalid_pointers.clear();
+                        stack_pointer_aliases.clear();
+                        known_invalid_pointers.clear();
                     }
                 }
                 ParsedLine::Comment { text: c_text, .. } => {
@@ -237,6 +248,8 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                         last_lea_local_slot_in_rax = false;
                         has_dynamic_stack_alignment = false;
                         restored_rsp_from_rbp = false;
+                        stack_pointer_aliases.clear();
+                        known_invalid_pointers.clear();
                     }
                 }
                 ParsedLine::Instruction(inst) => {
@@ -244,12 +257,22 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
 
                     match mn.as_str() {
                         "sub" => {
-                            if inst.operands.len() >= 2
-                                && let (Operand::Reg(r), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1])
-                                    && r.eq_ignore_ascii_case("rsp") {
+                            if inst.operands.len() >= 2 {
+                                if let (Operand::Reg(r), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1]) {
+                                    if r.eq_ignore_ascii_case("rsp") {
                                         tracker.current_rsp_offset += *val;
                                         tracker.allocated_frame_size += *val;
                                     }
+                                } else if let (Operand::Reg(r), Operand::Reg(_)) = (&inst.operands[0], &inst.operands[1]) {
+                                    if r.eq_ignore_ascii_case("rsp") {
+                                        has_dynamic_stack_alignment = true;
+                                    }
+                                }
+                            }
+                            if let Some(Operand::Reg(r)) = inst.operands.first() {
+                                let can = canonical_reg_name(r);
+                                known_invalid_pointers.remove(can);
+                            }
                         }
                         "and" => {
                             if inst.operands.len() >= 2
@@ -257,16 +280,21 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                     && r.eq_ignore_ascii_case("rsp") {
                                         has_dynamic_stack_alignment = true;
                                     }
-                            if let Some(Operand::Reg(dst)) = inst.operands.first()
-                                && canonical_reg_name(dst) == "rax" {
+                            if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                                let can = canonical_reg_name(dst);
+                                if can == "rax" {
                                     last_lea_local_slot_in_rax = false;
                                 }
+                                known_invalid_pointers.remove(can);
+                            }
                         }
                         "add" => {
+                            let mut is_rsp = false;
                             if inst.operands.len() >= 2
                                 && let (Operand::Reg(r), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1])
                                     && r.eq_ignore_ascii_case("rsp") {
                                         tracker.current_rsp_offset -= *val;
+                                        is_rsp = true;
                                         if has_dynamic_stack_alignment && !restored_rsp_from_rbp {
                                             issues.push(LintIssue::new(
                                                 file_id,
@@ -277,6 +305,10 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                             ));
                                         }
                                     }
+                            if !is_rsp && let Some(Operand::Reg(r)) = inst.operands.first() {
+                                let can = canonical_reg_name(r);
+                                known_invalid_pointers.remove(can);
+                            }
                         }
                         "push" => {
                             tracker.current_rsp_offset += 8;
@@ -293,10 +325,14 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                         }
                         "pop" => {
                             tracker.current_rsp_offset -= 8;
-                            if let Some(Operand::Reg(r)) = inst.operands.first()
-                                && canonical_reg_name(r) == "rax" {
+                            if let Some(Operand::Reg(r)) = inst.operands.first() {
+                                let can_r = canonical_reg_name(r);
+                                if can_r == "rax" {
                                     last_lea_local_slot_in_rax = false;
                                 }
+                                stack_pointer_aliases.remove(can_r);
+                                known_invalid_pointers.remove(can_r);
+                            }
                         }
                         "call" => {
                             let mut target_preserves_opt: Option<std::collections::HashSet<String>> = None;
@@ -354,7 +390,22 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                         "lea" => {
                             if inst.operands.len() >= 2
                                 && let (Operand::Reg(dst), Operand::Mem(mem)) = (&inst.operands[0], &inst.operands[1]) {
-                                    if canonical_reg_name(dst) == "rax" {
+                                    let can_dst = canonical_reg_name(dst);
+                                    known_invalid_pointers.remove(can_dst);
+                                    if dst.eq_ignore_ascii_case("rsp") {
+                                        if let Some((_, offset)) = parse_stack_offset(mem) {
+                                            if offset % 16 != 0 {
+                                                issues.push(LintIssue::new(
+                                                    file_id,
+                                                    inst.line,
+                                                    inst.offset,
+                                                    ERR_STACK_POINTER_DRIFT_MISALIGNMENT,
+                                                    2, // Advertencia
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if can_dst == "rax" {
                                         if let Some((_, _)) = parse_stack_offset(mem) {
                                             last_lea_local_slot_in_rax = true;
                                         } else {
@@ -371,11 +422,67 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                     if dst.eq_ignore_ascii_case("rsp") && src.eq_ignore_ascii_case("rbp") {
                                         restored_rsp_from_rbp = true;
                                     }
+                                    let can_dst = canonical_reg_name(dst);
+                                    let can_src = canonical_reg_name(src);
+                                    if can_src == "rsp" || stack_pointer_aliases.contains(can_src) {
+                                        stack_pointer_aliases.insert(can_dst.to_string());
+                                    } else {
+                                        stack_pointer_aliases.remove(can_dst);
+                                    }
+                                } else if let (Operand::Reg(dst), Operand::Imm(val)) = (&inst.operands[0], &inst.operands[1]) {
+                                    let can_dst = canonical_reg_name(dst);
+                                    stack_pointer_aliases.remove(can_dst);
+                                    let uval = *val as u64;
+                                    if uval > 0x00007FFFFFFF0000 || (uval < 0x10000 && uval != 0) {
+                                        known_invalid_pointers.insert(can_dst.to_string());
+                                    } else {
+                                        known_invalid_pointers.remove(can_dst);
+                                    }
+                                } else if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                                    let can_dst = canonical_reg_name(dst);
+                                    stack_pointer_aliases.remove(can_dst);
+                                    known_invalid_pointers.remove(can_dst);
                                 }
                                 if let (Operand::Reg(dst), _) = (&inst.operands[0], &inst.operands[1])
                                     && canonical_reg_name(dst) == "rax" {
                                         last_lea_local_slot_in_rax = false;
                                     }
+                                // Detección de dereferencia de punteros inválidos conocidos: mov reg, [rsi] o mov [rsi], reg
+                                for op in &inst.operands {
+                                    if let Operand::Mem(m) = op {
+                                        let m_low = m.to_ascii_lowercase();
+                                        for inv_reg in &known_invalid_pointers {
+                                            if m_low.split(&['+', '-', '*', '/', ' ', '[', ']', ':'][..]).any(|tok| canonical_reg_name(tok.trim()) == inv_reg.as_str()) {
+                                                issues.push(LintIssue::new(
+                                                    file_id,
+                                                    inst.line,
+                                                    inst.offset,
+                                                    ERR_STACK_FRAME_OUT_OF_BOUNDS,
+                                                    1, // Error
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                // Detección de alias de puntero de pila: mov [rdi], val donde rdi apunta a pila sin marco
+                                if let Operand::Mem(dst_mem) = &inst.operands[0] {
+                                    let m_low = dst_mem.to_ascii_lowercase();
+                                    for alias in &stack_pointer_aliases {
+                                        if m_low.split(&['+', '-', '*', '/', ' ', '[', ']', ':'][..]).any(|tok| canonical_reg_name(tok.trim()) == alias.as_str()) {
+                                            if tracker.allocated_frame_size == 0 {
+                                                issues.push(LintIssue::new(
+                                                    file_id,
+                                                    inst.line,
+                                                    inst.offset,
+                                                    ERR_STACK_FRAME_OUT_OF_BOUNDS,
+                                                    1, // Error
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                                 // Escritura en pila: mov [rsp + offset] o [rbp - offset], src
                                 if let Operand::Mem(dst_mem) = &inst.operands[0]
                                     && let Some((reg, offset)) = parse_stack_offset(dst_mem) {
@@ -398,7 +505,10 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                         // - Argumentos del caller en pila: [current_rsp_offset + 8 .. current_rsp_offset + 48]
                                         let in_saved_regs_zone = normalized_offset >= tracker.allocated_frame_size && normalized_offset <= tracker.current_rsp_offset + 8;
                                         let beyond_frame = normalized_offset + 8 > tracker.allocated_frame_size;
-                                        let is_out_of_bounds = normalized_offset < 0 || (tracker.allocated_frame_size > 0 && (in_saved_regs_zone || beyond_frame));
+                                        // En funciones hoja (allocated_frame_size == 0), escribir en memoria de pila positiva ([rsp + N])
+                                        // o negativa sin frame asignado es una violación de zona de rescate (Red Zone no existe en Win64)
+                                        let is_leaf_stack_corruption = tracker.allocated_frame_size == 0 && (reg == "rsp" || reg == "rbp");
+                                        let is_out_of_bounds = normalized_offset < 0 || is_leaf_stack_corruption || (tracker.allocated_frame_size > 0 && (in_saved_regs_zone || beyond_frame));
                                         if is_out_of_bounds {
                                             issues.push(LintIssue::new(
                                                 file_id,
@@ -462,10 +572,14 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                             }
                         }
                         "xor" | "or" => {
-                            if let Some(Operand::Reg(dst)) = inst.operands.first()
-                                && canonical_reg_name(dst) == "rax" {
+                            if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                                let can = canonical_reg_name(dst);
+                                if can == "rax" {
                                     last_lea_local_slot_in_rax = false;
                                 }
+                                known_invalid_pointers.remove(can);
+                                stack_pointer_aliases.remove(can);
+                            }
                         }
                         _ => {}
                     }
