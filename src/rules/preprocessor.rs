@@ -192,7 +192,7 @@ impl LintRule for PreprocessorGroupRule {
             let is_defined = defined_labels.contains_key(target);
             let is_extern = extern_declarations.contains(target);
             let is_standard_sys = STANDARD_EXTERNAL_SYMBOLS.contains(&target.as_str());
-            let is_special = target.starts_with("__") || target == "$";
+            let is_special = target.starts_with("__") || target.starts_with("ext_api_") || target == "$";
 
             if !is_defined && !is_extern && !is_standard_sys && !is_special {
                 issues.push(LintIssue::new(

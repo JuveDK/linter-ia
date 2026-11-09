@@ -43,7 +43,63 @@ impl PeDisasmLinter {
         let image_base = pe.image_base as u64;
         let mut total_issues = Vec::new();
 
-        // Recorrer las secciones ejecutables (.text, .code, etc.)
+        // 1. Extraer el mapa de funciones de la sección .pdata (RUNTIME_FUNCTION: 12 bytes cada una)
+        // struct RuntimeFunction { begin_rva: u32, end_rva: u32, unwind_info_rva: u32 }
+        let mut functions: Vec<(u64, u64)> = Vec::new();
+
+        if let Some(pdata_sec) = pe.sections.iter().find(|s| s.name().unwrap_or("").starts_with(".pdata")) {
+            let offset = pdata_sec.pointer_to_raw_data as usize;
+            let size = pdata_sec.size_of_raw_data as usize;
+            if offset + size <= bytes.len() {
+                let pdata_bytes = &bytes[offset..offset + size];
+                let num_entries = size / 12;
+                for i in 0..num_entries {
+                    let entry_offset = i * 12;
+                    let begin_rva = u32::from_le_bytes(pdata_bytes[entry_offset..entry_offset + 4].try_into().unwrap_or([0; 4])) as u64;
+                    let end_rva = u32::from_le_bytes(pdata_bytes[entry_offset + 4..entry_offset + 8].try_into().unwrap_or([0; 4])) as u64;
+                    if begin_rva < end_rva {
+                        functions.push((begin_rva, end_rva));
+                    }
+                }
+            }
+        }
+
+        // Si .pdata contiene funciones registradas, auditamos función por función de forma aislada
+        if !functions.is_empty() {
+            // Localizar la sección ejecutable principal (.text)
+            for (begin_rva, end_rva) in functions {
+                // Encontrar a qué sección pertenece la función
+                if let Some(sec) = pe.sections.iter().find(|s| {
+                    let s_start = s.virtual_address as u64;
+                    let s_size = if s.virtual_size > 0 { s.virtual_size as u64 } else { s.size_of_raw_data as u64 };
+                    begin_rva >= s_start && begin_rva < s_start + s_size
+                }) {
+                    let sec_rva = sec.virtual_address as u64;
+                    let raw_offset = sec.pointer_to_raw_data as usize;
+                    let func_offset_in_sec = (begin_rva - sec_rva) as usize;
+                    let func_len = (end_rva - begin_rva) as usize;
+
+                    let start_in_file = raw_offset + func_offset_in_sec;
+                    let end_in_file = start_in_file + func_len;
+
+                    if end_in_file <= bytes.len() {
+                        let func_bytes = &bytes[start_in_file..end_in_file];
+                        let func_va = image_base + begin_rva;
+
+                        let asm_text = self.disassemble_single_function(func_bytes, func_va, begin_rva);
+                        let mut parser = Parser::new(asm_text.as_bytes());
+                        let parsed_lines = parser.parse_all();
+
+                        let issues = self.engine.analyze(1, &parsed_lines);
+                        total_issues.extend(issues);
+                    }
+                }
+            }
+
+            return Ok(total_issues);
+        }
+
+        // Fallback: Si no tiene .pdata, recorrer las secciones ejecutables completas (.text)
         for section in &pe.sections {
             let is_executable = (section.characteristics & 0x20000000) != 0;
             if !is_executable {
@@ -65,19 +121,64 @@ impl PeDisasmLinter {
             let sec_va = image_base + section.virtual_address as u64;
             let sec_rva = section.virtual_address as u64;
 
-            // Desensamblar la sección a texto sintáctico NASM/MASM
             let asm_text = self.disassemble_section(sec_bytes, sec_va, sec_rva);
-
-            // Parsear con el parser de silicio de asmlint
             let mut parser = Parser::new(asm_text.as_bytes());
             let parsed_lines = parser.parse_all();
 
-            // Ejecutar el motor de 60+ reglas de hardware
             let section_issues = self.engine.analyze(1, &parsed_lines);
             total_issues.extend(section_issues);
         }
 
         Ok(total_issues)
+    }
+
+    /// Desensambla una función aislada delimitada por la tabla .pdata
+    fn disassemble_single_function(&self, bytes: &[u8], base_va: u64, base_rva: u64) -> String {
+        let mut decoder = Decoder::with_ip(64, bytes, base_va, DecoderOptions::NONE);
+        let mut formatter = MasmFormatter::new();
+        formatter.options_mut().set_uppercase_hex(true);
+        formatter.options_mut().set_first_operand_char_index(8);
+
+        let mut out = String::with_capacity(bytes.len() * 4);
+        out.push_str("default rel\nsection .text\n");
+        out.push_str(&format!("fn_{:X}:\n", base_rva));
+
+        let mut instr = Instruction::default();
+        let mut formatted_str = String::with_capacity(64);
+
+        while decoder.can_decode() {
+            decoder.decode_out(&mut instr);
+            formatted_str.clear();
+            formatter.format(&instr, &mut formatted_str);
+
+            let instr_rva = base_rva + (instr.ip() - base_va);
+            let mut line = formatted_str.trim().to_string();
+
+            // Etiqueta local (.lbl_X) con punto inicial para que la ABI Win64 entienda que son bifurcaciones internas de la misma función
+            out.push_str(&format!(".lbl_{:X}:\n", instr_rva));
+
+            if line.starts_with("call") {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
+                    line = format!("call ext_api_{}", parts[1]);
+                }
+            } else if line.starts_with('j') {
+                // Normalizar saltos a destinos de código en formato .lbl_X si el operando es hex
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let target_str = parts[1].trim_start_matches("0x").trim_end_matches(['h', 'H']);
+                    if u64::from_str_radix(target_str, 16).is_ok() {
+                        line = format!("{} .lbl_{}", parts[0], target_str.to_ascii_uppercase());
+                    }
+                }
+            }
+
+            out.push_str("    ");
+            out.push_str(&line);
+            out.push('\n');
+        }
+
+        out
     }
 
     /// Convierte bytes crudos de una sección ejecutable en código ensamblador normalizado
