@@ -11,6 +11,8 @@ use asmlint::output::lin_format::format_report_lin;
 use asmlint::shm::MemoriaxShm;
 use asmlint::output::shm_writer::write_diagnostics_to_shm;
 use asmlint::adversarial::runner::AdversarialRunner;
+use asmlint::polyglot::{PolyglotDispatcher, LanguageKind};
+use asmlint::polyglot::diagnostic::DiagnosticSeverity;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -110,12 +112,11 @@ fn main() {
                         idx += 1;
                     }
                 }
-                "--key" => {
-                    if idx + 1 < args.len() {
+                "--key"
+                    if idx + 1 < args.len() => {
                         key = Some(args[idx + 1].clone());
                         idx += 1;
                     }
-                }
                 _ => {}
             }
             idx += 1;
@@ -184,6 +185,50 @@ fn main() {
     };
 
     let start = Instant::now();
+    let path_obj = std::path::Path::new(file_path);
+    let lang_kind = PolyglotDispatcher::detect_language(path_obj, &source);
+
+    // Si es Rust (.rs) o Go (.go), despachar al motor políglota unificado
+    if lang_kind == LanguageKind::Rust || lang_kind == LanguageKind::Go {
+        let source_str = String::from_utf8_lossy(&source);
+        let poly_diags = PolyglotDispatcher::lint(path_obj, &source_str, lang_kind);
+        let duration = start.elapsed();
+
+        if is_lin_mode {
+            println!("LINT:POLY:COUNT:{}[", poly_diags.len());
+            for d in &poly_diags {
+                println!("  {}", d.to_lin_compact());
+            }
+            println!("]");
+        } else {
+            let lang_label = if lang_kind == LanguageKind::Rust { "Rust (Silicio + Clippy)" } else { "Go (Silicio + golangci-lint)" };
+            println!("=== Reporte asmlint Políglota ({}) ===", lang_label);
+            println!("Archivo: {} ({} bytes)", file_path, source.len());
+            println!("Tiempo de análisis: {:.2?}", duration);
+            println!("Hallazgos encontrados: {}", poly_diags.len());
+            println!("--------------------------------------------------");
+            for d in &poly_diags {
+                let sev_str = match d.severity {
+                    DiagnosticSeverity::Error => "ERROR",
+                    DiagnosticSeverity::Warning => "ADVERTENCIA",
+                    DiagnosticSeverity::Performance => "RENDIMIENTO",
+                    DiagnosticSeverity::Security => "SEGURIDAD",
+                    DiagnosticSeverity::Note => "NOTA",
+                };
+                println!("[{}] Línea {}:{} [{}] -> {}", sev_str, d.line, d.col, d.code, d.message);
+                if let Some(sug) = &d.suggestion {
+                    println!("  💡 Sugerencia: {}", sug);
+                }
+            }
+            println!("==================================================");
+        }
+
+        let has_errors = poly_diags.iter().any(|d| d.severity == DiagnosticSeverity::Error || d.severity == DiagnosticSeverity::Security);
+        if has_errors {
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // Detección automática: ¿Es un binario PE ejecutable (.exe / .dll) o código fuente .asm?
     let is_pe = PeDisasmLinter::is_pe_binary(&source);
@@ -239,21 +284,21 @@ fn main() {
             let current_line_num = (idx + 1) as u32;
 
             if unaligned_loop_lines.contains(&current_line_num) {
-                new_lines.push("    align 32".to_string());
+                new_lines.push("    align 32");
                 fix_count += 1;
             }
 
             if needs_cld_lines.contains(&current_line_num) {
-                new_lines.push("    cld".to_string());
+                new_lines.push("    cld");
                 fix_count += 1;
             }
 
             if missing_vzeroupper_lines.contains(&current_line_num) {
-                new_lines.push("    vzeroupper".to_string());
+                new_lines.push("    vzeroupper");
                 fix_count += 1;
             }
 
-            new_lines.push(line_content.to_string());
+            new_lines.push(line_content);
         }
 
         if fix_count > 0 {
@@ -280,7 +325,8 @@ fn main() {
             if is_lin_mode {
                 println!("SIMPLIFY:COUNT:{}[\n", suggestions.len());
                 for s in &suggestions {
-                    println!("  L{}|{} -> {}|{}", s.line, s.original, s.replacement.replace('\n', "; "), s.performance_gain);
+                    let repl = s.replacement.replace('\n', "; ");
+                    println!("  L{}|{} -> {}|{}", s.line, s.original, repl, s.performance_gain);
                 }
                 println!("]");
             } else {
@@ -298,7 +344,37 @@ fn main() {
     }
 
     if is_lin_mode {
-        println!("{}", format_report_lin(&issues));
+        if is_pe {
+            let total_count = issues.len();
+            let err_count = issues.iter().filter(|i| i.severity == 1).count();
+            let warn_count = issues.iter().filter(|i| i.severity == 2).count();
+            let note_count = issues.iter().filter(|i| i.severity == 3).count();
+            println!("LINT:PE64:STATUS:{}|TOTAL:{}|CRIT_ERR:{}|WARN:{}|SILICON_NOTES:{}|INFO:[Binario PE64 compilado analizado quirurgicamente. Las notas corresponden a padding/alineacion de hardware del compilador]",
+                if err_count == 0 { "PASS" } else { "ANOMALIES" },
+                total_count, err_count, warn_count, note_count);
+        } else {
+            println!("{}", format_report_lin(&issues));
+        }
+    } else if is_pe {
+        let total_count = issues.len();
+        let err_count = issues.iter().filter(|i| i.severity == 1).count();
+        let warn_count = issues.iter().filter(|i| i.severity == 2).count();
+        let note_count = issues.iter().filter(|i| i.severity == 3).count();
+
+        println!("=== Reporte asmlint Quirúrgico (Binario Compilado PE64) ===");
+        println!("Archivo: {} ({} bytes)", file_path, source.len());
+        println!("Tiempo de análisis: {:.2?}", duration);
+        println!("Total Instrucciones/Patrones Auditados: {}", total_count);
+        println!("--------------------------------------------------");
+        println!("📊 RESUMEN EJECUTIVO PARA AGENTES IA Y HUMANOS:");
+        println!("  • Errores Críticos de Pila:        {}", err_count);
+        println!("  • Advertencias Microarquitectura:  {}", warn_count);
+        println!("  • Notas de Silicio / Padding NOP:  {}", note_count);
+        println!("--------------------------------------------------");
+        println!("ℹ️  ACLARACIÓN DE SILICIO: Las 'Notas' no representan bugs ni fallos en el código;");
+        println!("   son instrucciones de relleno de alineación (0x90/0xCC) insertadas por el compilador.");
+        println!("   Estado del Binario: {}", if err_count == 0 { "✅ ÓPTIMO Y ESTABLE PARA EJECUCIÓN" } else { "⚠️  REQUIERE AUDITORÍA DE INVARIANTES" });
+        println!("==================================================");
     } else {
         println!("=== Reporte ASMLint Quirúrgico ===");
         println!("Archivo: {} ({} bytes)", file_path, source.len());

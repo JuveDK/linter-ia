@@ -188,7 +188,7 @@ impl LintRule for PreprocessorGroupRule {
         // 0x0013: UndefinedLabelTarget
         let mut referenced_labels_set = HashSet::new();
         for (target, line, offset) in &label_references {
-            referenced_labels_set.insert(target.clone());
+            referenced_labels_set.insert(target.as_str());
             let is_defined = defined_labels.contains_key(target);
             let is_extern = extern_declarations.contains(target);
             let is_standard_sys = STANDARD_EXTERNAL_SYMBOLS.contains(&target.as_str());
@@ -207,7 +207,7 @@ impl LintRule for PreprocessorGroupRule {
 
         // 0x0015: UnreferencedLabel (etiquetas privadas no referenciadas)
         for (lbl, (l, o)) in &defined_labels {
-            if (lbl.contains('.') || lbl.starts_with('.')) && !referenced_labels_set.contains(lbl) {
+            if (lbl.contains('.') || lbl.starts_with('.')) && !referenced_labels_set.contains(lbl.as_str()) {
                 issues.push(LintIssue::new(
                     file_id,
                     *l,

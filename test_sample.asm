@@ -5,6 +5,7 @@ section .text
 global test_func
 extern SomeApi
 
+; @asmlint:pure_simd
 test_func:
     ; Prólogo Win64 canónico: preserva no-volátiles y alinea pila a 16 bytes previa a call
     push rbp

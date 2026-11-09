@@ -8,6 +8,7 @@ pub mod snippets;
 pub mod output;
 pub mod adversarial;
 pub mod pe;
+pub mod polyglot;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

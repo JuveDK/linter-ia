@@ -15,8 +15,8 @@ impl BreachLogger {
     }
 
     pub fn init_header_if_needed(&self) {
-        if !Path::new(&self.file_path).exists() {
-            if let Ok(mut f) = OpenOptions::new().create(true).write(true).open(&self.file_path) {
+        if !Path::new(&self.file_path).exists()
+            && let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&self.file_path) {
                 let _ = writeln!(
                     f,
                     "# Registro Forense de Brechas Adversariales // asmlint\n\n\
@@ -25,7 +25,6 @@ impl BreachLogger {
                      ---\n"
                 );
             }
-        }
     }
 
     pub fn record_breach(

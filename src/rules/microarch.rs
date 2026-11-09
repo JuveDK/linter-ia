@@ -243,11 +243,11 @@ impl LintRule for MicroarchitectureGroupRule {
                         instructions_since_cmp = 0;
                         intermediate_inst_between_cmp_jcc = None;
                     } else if mn.starts_with('j') && mn != "jmp" {
-                        if instructions_since_cmp > 0 {
-                            if let Some((l, o)) = prev_cmp_test_line {
+                        if instructions_since_cmp > 0
+                            && let Some((l, o)) = prev_cmp_test_line {
                                 // 0x004D: MacroFusionHazard (instrucción no modificadora de flags como mov/lea interrumpiendo el par cmp+jcc)
-                                if let Some((ref inter_mn, inter_line, inter_offset)) = intermediate_inst_between_cmp_jcc {
-                                    if matches!(inter_mn.as_str(), "mov" | "lea" | "nop" | "movzx" | "movsx") {
+                                if let Some((ref inter_mn, inter_line, inter_offset)) = intermediate_inst_between_cmp_jcc
+                                    && matches!(inter_mn.as_str(), "mov" | "lea" | "nop" | "movzx" | "movsx") {
                                         issues.push(LintIssue::new(
                                             file_id,
                                             inter_line,
@@ -256,7 +256,6 @@ impl LintRule for MicroarchitectureGroupRule {
                                             2, // Advertencia de degradación de ROB y decodificador
                                         ));
                                     }
-                                }
                                 // 0x0049: BrokenMacroFusion general
                                 if instructions_since_cmp < 3 {
                                     issues.push(LintIssue::new(
@@ -268,7 +267,6 @@ impl LintRule for MicroarchitectureGroupRule {
                                     ));
                                 }
                             }
-                        }
                         prev_cmp_test_line = None;
                         instructions_since_cmp = 0;
                         intermediate_inst_between_cmp_jcc = None;
@@ -297,9 +295,9 @@ impl LintRule for MicroarchitectureGroupRule {
                                 _ => String::new(),
                             };
 
-                            if passed_label_since_mov && label_distance_from_mov <= 4 {
-                                if let Some((prev_reg, prev_src, _prev_l, _prev_o)) = &last_mov_reg_source {
-                                    if prev_reg == &d_low && prev_src == &s_repr && !s_repr.is_empty() {
+                            if passed_label_since_mov && label_distance_from_mov <= 4
+                                && let Some((prev_reg, prev_src, _prev_l, _prev_o)) = &last_mov_reg_source
+                                    && prev_reg == &d_low && prev_src == &s_repr && !s_repr.is_empty() {
                                         issues.push(LintIssue::new(
                                             file_id,
                                             inst.line,
@@ -308,8 +306,6 @@ impl LintRule for MicroarchitectureGroupRule {
                                             2, // Advertencia de registro desperdiciado
                                         ));
                                     }
-                                }
-                            }
 
                             last_mov_reg_source = Some((d_low, s_repr, inst.line, inst.offset));
                             passed_label_since_mov = false;

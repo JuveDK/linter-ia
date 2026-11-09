@@ -40,6 +40,9 @@ En desarrollo de bajo nivel, los *bypasses* cosméticos y la adopción ciega de 
 
 ## 2. Pilares del Sistema
 
+0. **Arquitectura Políglota Unificada de Doble Capa:** Unificación en un solo binario del análisis de Ensamblador x64, binarios PE64, Rust (.rs) con inspección anidada de sm!, y Go (.go) con escape analysis y control de concurrencia, más orquestación transparente de Clippy y golangci-lint.
+
+
 1. **Linter Quirúrgico de Silicio:** Detección matemática de crashes de hardware, alineación de pila, contratos ABI, macro-fusión (`0x004D`), recargas redundantes tras fallthrough (`0x004C`), dispersión de memoria (`0x003B`), shadow space y transiciones AVX con `vzeroupper`.
 2. **Motor Autofix Quirúrgico (`--fix`):** Corrección automática de silicio sin alterar la lógica de negocio (inyección de `cld`, `align 32` en cabeceras de loops y `vzeroupper` antes de `ret`).
 3. **Rastreador de Variables Locales / Marco de Pila:** Monitoreo dinámico de ranuras en pila y registros volátiles vivos.

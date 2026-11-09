@@ -8,6 +8,7 @@ pub fn write_diagnostics_to_shm(shm: &MemoriaxShm, issues: &[LintIssue]) -> Resu
     // Escribir físicamente en el sector reservado para diagnósticos de MEMORIAx SHM
     // (Inmediatamente tras el header base de 64 bytes)
     // Se escribe in-place con operaciones volátiles para evitar alocación de 4.1 KB en la pila
+    // SAFETY: shm.as_mut_ptr() apunta a una región SHM mapeada válida de tamaño >= 4096 bytes garantizada por MemoriaxShm
     unsafe {
         let dest = shm.as_mut_ptr().add(64) as *mut DiagnosticsPacket;
 

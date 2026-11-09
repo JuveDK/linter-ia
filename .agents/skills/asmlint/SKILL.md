@@ -1,32 +1,37 @@
 ---
 name: asmlint
-description: Linter Quirúrgico x86/x64, Rastreador de Pila, Optimizador Peephole, Autofix de Microarquitectura y Snippets Canónicos de Silicio (Rust puro + MEMORIAx Zero-Copy SHM). Úsalo SIEMPRE que analices, escribas o refactorices código en Ensamblador (NASM, MASM, FASM).
+description: Super Linter Quirúrgico Políglota x86/x64, Rust y Go, Rastreador de Pila, Optimizador Peephole, Autofix de Silicio y Snippets Canónicos (Rust puro + Zero-Copy MEMORIAx SHM). Úsalo SIEMPRE que analices, escribas o refactorices código en Ensamblador (NASM, MASM, FASM), binarios compilados PE64 (.exe/.dll), Rust (.rs) o Go (.go).
 ---
 
-# ⚡ Habilidad ASMLint: Linter de Silicio y Asistente ASM
+# ⚡ Habilidad ASMLint: Linter Políglota de Silicio y Asistente ASM / Rust / Go
 
-Esta habilidad permite a cualquier IA en Antigravity verificar matemáticamente código ensamblador x86_64, auditar contratos de silicio y convenciones de microarquitectura (Agner Fog / Intel / AMD), evitar parones de pipeline, detectar variables locales no inicializadas, aplicar autofix automático e ignorar suposiciones externas arbitrarias cuando se desarrollan kernels bare-metal puros.
+Esta habilidad permite a cualquier IA en Antigravity verificar matemáticamente código ensamblador x86_64, binarios ejecutables PE64, código fuente Rust y Go, auditar contratos de silicio y convenciones de microarquitectura (Agner Fog / Intel / AMD), evitar parones de pipeline, detectar variables locales no inicializadas, carreras de goroutines, clones innecesarios, aplicar autofix automático e ignorar suposiciones externas arbitrarias cuando se desarrollan kernels bare-metal puros.
 
 ## 🧠 Filosofía para la IA Revisora: Recreación Autónoma de Silicio
-> **DIRECTIVA FUNDACIONAL:** En proyectos de ensamblador de bajo nivel, **es siempre superior recrear las rutinas y contratos por completo sin intervenciones ajenas ni librerías de terceros (Microsoft, GCC, etc.)**. Las convenciones estándar de terceros arrastran décadas de deuda técnica y errores de diseño.
+> **DIRECTIVA FUNDACIONAL:** En proyectos de bajo nivel, **es siempre superior recrear las rutinas y contratos por completo sin intervenciones ajenas ni librerías de terceros (Microsoft, GCC, etc.)**. Las convenciones estándar de terceros arrastran décadas de deuda técnica y errores de diseño.
 >
-> Cuando `asmlint` reporte advertencias del tipo `ExternalAbiBoundary (0x000B)`:
-> 1. Si estás en un kernel bare-metal autónomo o motor de inferencia interno, **ignora los supuestos de convenciones externas** y anota la función con contratos explícitos:
->    ```nasm
->    ; @asmlint:pure_simd
->    ; @asmlint:preserves rbx, r12, rdx
->    mi_kernel_vectorial:
->    ```
-> 2. Si el proyecto expresamente necesita interoperar con una DLL externa del sistema operativo huésped, entonces respeta la frontera ABI sabiendo el costo exacto.
+> 1. Cuando `asmlint` reporte advertencias del tipo `ExternalAbiBoundary (0x000B)`:
+>    - En kernels bare-metal autónomos: **ignora los supuestos de convenciones externas** y anota la función con contratos explícitos:
+>      ```nasm
+>      ; @asmlint:pure_simd
+>      ; @asmlint:preserves rbx, r12, rdx
+>      mi_kernel_vectorial:
+>      ```
+> 2. En código **Rust (`.rs`)**:
+>    - Audita clones en bucles calientes (`RUST_HOT_PATH_CLONE`), allocations dinámicas de Heap (`RUST_HOT_PATH_HEAP_ALLOC`), bloques `unsafe` sin contrato `// SAFETY:` y analiza de forma anidada cualquier bloque ensamblador dentro de `asm!(...)`.
+> 3. En código **Go (`.go`)**:
+>    - Audita captura de variables en goroutines (`GO_LOOP_GOROUTINE_CAPTURE`), canales sin búfer con riesgo de fuga (`GO_UNBUFFERED_CHAN_LEAK_RISK`), omisiones ciegas de error (`GO_UNCHECKED_ERROR`) y slices no predimensionados.
+> 4. En binarios ejecutables **PE64 (`.exe` / `.dll`)**:
+>    - Desensambla funciones reales mediante `.pdata` de Win64 y emite un resumen ejecutivo anti-alucinaciones, aclarando que las notas de silicio corresponden a padding NOP/INT3 del compilador.
 
 ## 🛠️ Herramientas MCP Disponibles
 
 1. **`asmlint_scan`**:
-   - Escanea un archivo fuente `.asm`, un binario ejecutable PE (`.exe` o `.dll`), o un string de código fuente al vuelo.
+   - Escanea un archivo fuente `.asm`, `.rs`, `.go`, o un binario ejecutable PE (`.exe` o `.dll`), o un string de código fuente al vuelo.
    - En binarios PE: extrae funciones aisladas mediante la tabla de excepciones `.pdata` de Win64 y analiza desensamblado nativo x64.
    - Aplica las reglas de silicio: Win64 ABI, ciclo de vida de variables en pila, directivas, saltos/flags, operandos, microarquitectura AVX/XMM, macro-fusión (0x004D), recargas tras fallthrough (0x004C), dispersión en saltos de página (0x003B) y concurrencia.
    - Parámetros:
-     - `file_path`: Ruta absoluta al archivo `.asm`, `.exe` o `.dll`.
+     - `file_path`: Ruta absoluta al archivo `.asm`, `.rs`, `.go`, `.exe` o `.dll`.
      - `asm_code`: Código ensamblador en texto (si no hay archivo).
      - `format`: `'lin'` (por defecto, para ultra-ahorro de tokens IA) o `'text'`.
      - `shm_sync`: `true` para depositar diagnósticos en `Local\MEMORIAx_SHM`.
@@ -48,14 +53,3 @@ Esta habilidad permite a cualquier IA en Antigravity verificar matemáticamente 
      - `win64_frame`: Prólogo y epílogo robusto con alineación de 16 bytes y no-volátiles.
      - `win64_fastcall_invoke`: Preparación garantizada de `rcx, rdx, r8, r9` con shadow space.
      - `win64_local_vars_frame`: Marco con variables locales y shadow space unificado.
-     - `memx_shm_writer`: Escritura atómica en `Local\MEMORIAx_SHM` con `sfence`.
-     - `memx_shm_reader`: Lectura sincronizada con `lfence`.
-     - `avx_bulk_stream_writer`: Streaming non-temporal `vmovntdq` + `vzeroupper`.
-     - `spinlock_acquire_release`: Cerrojo atómico `lock bts` + `pause`.
-     - `simd_avx2_copy`: Bucle desenrollado a velocidad física de memoria.
-
-5. **`asmlint_list_snippets`**:
-   - Lista todos los snippets canónicos registrados.
-
-## 📌 Directiva de Silicio
-Cuando el usuario pida programar, revisar o depurar código Ensamblador (`.asm`), invoca `asmlint_scan` sobre el código antes de dar por buena cualquier solución para garantizar que no existan violaciones de hardware ni lecturas de basura en pila.

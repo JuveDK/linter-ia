@@ -4,7 +4,14 @@ Sistema de análisis estático, rastreo de ciclo de vida de variables locales, o
 
 ---
 
-## ⚡ Características Principales y Novedades (Upgrade 2)
+## ⚡ Características Principales y Novedades (Upgrade 3: Motor Políglota Unificado)
+
+0. **Arquitectura Políglota Universal (Rust, Go, ASM y PE64)**:
+   - Despacho transparente por extensión y firma binaria: audita .asm, .rs, .go y .exe/.dll con un único ejecutable.
+   - **En Rust (.rs)**: Auditoría de Silicio (clones en bucles, heap allocations ocultas, bloques unsafe indocumentados), inspección cruzada de bloques sm!(...) anidados, y orquestación del 100% de reglas oficiales de Clippy en JSON.
+   - **En Go (.go)**: Detección de fugas de memoria y carreras por captura de goroutines en bucles, canales sin búfer y descarte ciego de errores.
+   - **Resumen Anti-Alucinación para IAs**: Reporte ejecutivo claro que desglosa errores reales frente a bytes de padding NOP/INT3 del compilador.
+
 
 1. **Auditoría Quirúrgica de Binarios Compilados PE (.exe / .dll)**:
    - Detección automática por firma mágica `MZ` de binarios portables ejecutables de 64 bits (`PE64`).
@@ -59,6 +66,12 @@ Sistema de auto-mejora continua mediante un agente externo atacante con mentalid
 - **Cerrojo Estricto de Confirmación y Protección de API:** Requiere aprobación manual explícita (`s/N`) directamente en la terminal antes de iniciar cualquier conexión HTTP o consumir tokens de la API. Si se cierra la ventana o se responde `N`, se aborta inmediatamente con cero peticiones enviadas.
 - **Lanzador Independiente de Escritorio (`ejecutar_adversarial.bat`):** Permite invocar la suite de pruebas fuera del entorno headless de IDEs para visualizar directamente la consola interactiva con 10 rondas auditadas por defecto.
 - **Registro Forense Silencioso:** Los vectores que logran burlar el análisis se guardan en `.asmlint_breaches.md` al lado del núcleo con el payload exacto para generar parches quirúrgicos.
+
+---
+
+## ⚡ Diccionario LIN v4.0 (Para Agentes IA)
+
+Para agentes autónomos que consumen la salida --lin, consultar [LIN_DICTIONARY.md](LIN_DICTIONARY.md) para el parseo formal de operadores (⚡, ◉, ⊗), códigos de severidad (LINT:E, LINT:P, LINT:S) y la interpretación matemática de notas de silicio en binarios compilados.
 
 ---
 

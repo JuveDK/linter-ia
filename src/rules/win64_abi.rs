@@ -101,7 +101,7 @@ impl LintRule for Win64AbiGroupRule {
                             if !t.is_empty() {
                                 let can = canonical_reg_name(t);
                                 if !can.is_empty() {
-                                    pending_preserves.insert(can.to_string());
+                                    pending_preserves.insert(can.to_ascii_lowercase());
                                 }
                             }
                         }
@@ -335,11 +335,10 @@ impl LintRule for Win64AbiGroupRule {
 
                             if !is_baremetal || is_standard_external_api || is_indirect_call {
                                 for reg in CALLEE_ARG_REGS {
-                                    if let Some(target_p) = &target_preserves_opt {
-                                        if target_p.contains(*reg) {
+                                    if let Some(target_p) = &target_preserves_opt
+                                        && target_p.contains(*reg) {
                                             continue; // Preservado según contrato anotado
                                         }
-                                    }
                                     clobbered_arg_regs.insert(reg.to_string());
                                 }
                             }
@@ -390,13 +389,11 @@ impl LintRule for Win64AbiGroupRule {
                             function_has_ret = true;
                         }
                         _ => {
-                            if mn == "mov" && inst.operands.len() >= 2 {
-                                if let (Operand::Reg(dst), Operand::Reg(src)) = (&inst.operands[0], &inst.operands[1]) {
-                                    if dst.eq_ignore_ascii_case("rsp") && src.eq_ignore_ascii_case("rbp") {
+                            if mn == "mov" && inst.operands.len() >= 2
+                                && let (Operand::Reg(dst), Operand::Reg(src)) = (&inst.operands[0], &inst.operands[1])
+                                    && dst.eq_ignore_ascii_case("rsp") && src.eq_ignore_ascii_case("rbp") {
                                         rsp_restored_via_rbp = true;
                                     }
-                                }
-                            }
 
                             // Monitoreo de 0x0003: NonVolatileClobber (usando canonical_reg_name para atrapar ebx, bl, edi, r12d, etc.)
                             if let Some(Operand::Reg(r)) = inst.operands.first() {

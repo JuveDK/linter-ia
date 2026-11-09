@@ -152,7 +152,9 @@ impl PeDisasmLinter {
             formatter.format(&instr, &mut formatted_str);
 
             let instr_rva = base_rva + (instr.ip() - base_va);
-            let mut line = formatted_str.trim().to_string();
+            let mut line_buf = String::with_capacity(64);
+            line_buf.push_str(formatted_str.trim());
+            let mut line = line_buf;
 
             // Etiqueta local (.lbl_X) con punto inicial para que la ABI Win64 entienda que son bifurcaciones internas de la misma función
             out.push_str(&format!(".lbl_{:X}:\n", instr_rva));
@@ -201,15 +203,16 @@ impl PeDisasmLinter {
             formatter.format(&instr, &mut formatted_str);
 
             let instr_rva = base_rva + (instr.ip() - base_va);
-            let mut line = formatted_str.trim().to_string();
+            let mut line_buf = String::with_capacity(64);
+            line_buf.push_str(formatted_str.trim());
+            let mut line = line_buf;
 
             // Detectar inicio de prólogo canónico para demarcar funciones independientes
-            if line.starts_with("sub rsp,") || line.starts_with("push rbp") || line.starts_with("push rbx") {
-                if !in_func_block {
+            if (line.starts_with("sub rsp,") || line.starts_with("push rbp") || line.starts_with("push rbx"))
+                && !in_func_block {
                     out.push_str(&format!("sub_{:X}:\n", instr_rva));
                     in_func_block = true;
                 }
-            }
 
             // Emitir etiqueta local (.fn_X) para referencias internas
             out.push_str(&format!(".fn_{:X}:\n", instr_rva));

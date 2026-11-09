@@ -13,6 +13,7 @@ pub fn find_newline(slice: &[u8]) -> Option<usize> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: Requiere target_feature avx2 habilitado y slice.len() >= 32
 unsafe fn find_newline_avx2(slice: &[u8]) -> Option<usize> {
     use std::arch::x86_64::*;
 

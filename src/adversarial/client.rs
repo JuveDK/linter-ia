@@ -176,6 +176,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
         let path_w: Vec<u16> = OsStr::new(path).encode_wide().chain(once(0)).collect();
         let user_agent: Vec<u16> = OsStr::new("ASMLint-Hacker/1.0").encode_wide().chain(once(0)).collect();
 
+        // SAFETY: Inicialización WinHTTP sesión nativa Win32
         let h_session = unsafe {
             WinHttpOpen(
                 user_agent.as_ptr(),
@@ -189,6 +190,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
             return Err("WinHttpOpen falló".to_string());
         }
 
+        // SAFETY: Conexión HTTPS segura WinHTTP nativa Win32
         let h_connect = unsafe {
             WinHttpConnect(
                 h_session,
@@ -203,6 +205,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
         }
 
         let verb_w: Vec<u16> = OsStr::new("POST").encode_wide().chain(once(0)).collect();
+        // SAFETY: Apertura de petición HTTP nativa Win32
         let h_request = unsafe {
             WinHttpOpenRequest(
                 h_connect,

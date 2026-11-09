@@ -137,22 +137,18 @@ impl LintRule for OperandsAndPointersGroupRule {
                                         let p = part.trim();
                                         if let Some(star_pos) = p.find('*') {
                                             let scale_str = p[star_pos+1..].trim();
-                                            if let Ok(scale) = scale_str.parse::<u64>() {
-                                                if scale >= 4096 {
+                                            if let Ok(scale) = scale_str.parse::<u64>()
+                                                && scale >= 4096 {
                                                     has_big = true;
                                                 }
-                                            }
                                         }
                                         // Verificar si hay desplazamiento directo > 4096 en bucle
                                         if p.starts_with("0x") || p.starts_with("0X") {
-                                            if let Ok(v) = u64::from_str_radix(&p[2..], 16) {
-                                                if v >= 4096 { has_big = true; }
-                                            }
-                                        } else if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
-                                            if let Ok(v) = p.parse::<u64>() {
-                                                if v >= 4096 { has_big = true; }
-                                            }
-                                        }
+                                            if let Ok(v) = u64::from_str_radix(&p[2..], 16)
+                                                && v >= 4096 { has_big = true; }
+                                        } else if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty()
+                                            && let Ok(v) = p.parse::<u64>()
+                                                && v >= 4096 { has_big = true; }
                                     }
                                     has_big
                                 } else {
@@ -209,14 +205,13 @@ impl LintRule for OperandsAndPointersGroupRule {
                                     if r.eq_ignore_ascii_case("rsp") {
                                         if mn == "sub" { current_rsp_offset += *val; } else { current_rsp_offset -= *val; }
                                     }
-                                } else if let (Operand::Reg(r), _) = (&inst.operands[0], &inst.operands[1]) {
-                                    if r.eq_ignore_ascii_case("rsp") {
+                                } else if let (Operand::Reg(r), _) = (&inst.operands[0], &inst.operands[1])
+                                    && r.eq_ignore_ascii_case("rsp") {
                                         // Modificación dinámica de RSP (sub rsp, reg): la alineación deja de ser estática
                                         if !dynamic_rsp_aligned {
                                             current_rsp_offset += 8; // Presumir impar/desalineado hasta prueba de 'and rsp, -16'
                                         }
                                     }
-                                }
                             }
                         }
                         "and" => {
@@ -256,11 +251,10 @@ impl LintRule for OperandsAndPointersGroupRule {
                                             }
                                         }
                                     }
-                                    if !num_found {
-                                        if current_rsp_offset % 16 == 0 {
+                                    if !num_found
+                                        && current_rsp_offset % 16 == 0 {
                                             is_aligned = true;
                                         }
-                                    }
                                 } else {
                                     // Direcciones que no sean de pila no se presumen desalineadas a menos que tengan un offset impar explícito
                                     let mut odd_offset = false;
@@ -317,7 +311,7 @@ impl LintRule for OperandsAndPointersGroupRule {
                                 ));
                             } else if let Ok(val) = u64::from_str_radix(inside_brackets.trim_start_matches("0x").trim_end_matches(['h', 'H']), 16) {
                                 // En Windows x64 user-mode, direcciones > 0x7FFFFFFF0000 o punteros canónicos fijos fuera de rango son inválidos
-                                if val > 0x00007FFFFFFF0000 || val < 0x10000 {
+                                if !(0x10000..=0x00007FFFFFFF0000).contains(&val) {
                                     issues.push(LintIssue::new(
                                         file_id,
                                         inst.line,
@@ -526,8 +520,8 @@ impl LintRule for OperandsAndPointersGroupRule {
                         }
                     } else if mn == "mov" && inst.operands.len() == 2 {
                         // Escritura en pila: mov [rsp + off], reg / mov [rsp + off], 0
-                        if let (Operand::Mem(m), src_op) = (&inst.operands[0], &inst.operands[1]) {
-                            if let Some((_, off)) = parse_stack_offset(m) {
+                        if let (Operand::Mem(m), src_op) = (&inst.operands[0], &inst.operands[1])
+                            && let Some((_, off)) = parse_stack_offset(m) {
                                 match src_op {
                                     Operand::Imm(0) => {
                                         zeroed_stack_slots.insert(off);
@@ -545,7 +539,6 @@ impl LintRule for OperandsAndPointersGroupRule {
                                     }
                                 }
                             }
-                        }
 
                         // Lectura de pila a registro: mov reg, [rsp + off]
                         if let (Operand::Reg(r), Operand::Mem(m)) = (&inst.operands[0], &inst.operands[1]) {

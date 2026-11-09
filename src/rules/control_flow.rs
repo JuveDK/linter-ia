@@ -144,8 +144,8 @@ impl LintRule for ControlFlowGroupRule {
                         // 0x004F: UnproductiveSpinLoop (bucle cerrado por salto condicional directo a la etiqueta sin pause ni I/O)
                         if !loop_has_pause && !loop_has_memory_or_state_change
                             && let Some(Operand::LabelRef(target)) = inst.operands.first()
-                                && last_label.as_ref().map(|l| l.eq_ignore_ascii_case(target)).unwrap_or(false) {
-                                    if let Some((l, o)) = last_label_line_offset {
+                                && last_label.as_ref().map(|l| l.eq_ignore_ascii_case(target)).unwrap_or(false)
+                                    && let Some((l, o)) = last_label_line_offset {
                                         issues.push(LintIssue::new(
                                             file_id,
                                             l,
@@ -154,7 +154,6 @@ impl LintRule for ControlFlowGroupRule {
                                             2, // Advertencia: bucle spin sin pause que quema CPU y destruye la ejecución fuera de orden
                                         ));
                                     }
-                                }
                         let is_signed_jump = matches!(mn.as_str(), "jg" | "jge" | "jl" | "jle");
                         if is_signed_jump && prev_operands.iter().any(|op| op.contains("rel") || op.contains("offset")) {
                             issues.push(LintIssue::new(

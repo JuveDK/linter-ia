@@ -224,7 +224,7 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                             if !t.is_empty() {
                                 let can = canonical_reg_name(t);
                                 if !can.is_empty() {
-                                    pending_preserves.insert(can.to_string());
+                                    pending_preserves.insert(can.to_ascii_lowercase());
                                 }
                             }
                         }
@@ -263,11 +263,10 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                         tracker.current_rsp_offset += *val;
                                         tracker.allocated_frame_size += *val;
                                     }
-                                } else if let (Operand::Reg(r), Operand::Reg(_)) = (&inst.operands[0], &inst.operands[1]) {
-                                    if r.eq_ignore_ascii_case("rsp") {
+                                } else if let (Operand::Reg(r), Operand::Reg(_)) = (&inst.operands[0], &inst.operands[1])
+                                    && r.eq_ignore_ascii_case("rsp") {
                                         has_dynamic_stack_alignment = true;
                                     }
-                                }
                             }
                             if let Some(Operand::Reg(r)) = inst.operands.first() {
                                 let can = canonical_reg_name(r);
@@ -350,11 +349,10 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                             if !current_func_pure_simd && !is_pure_simd_target {
                                 for reg in tracker.live_register_variables.keys() {
                                     let can_reg = canonical_reg_name(reg);
-                                    if let Some(target_p) = &target_preserves_opt {
-                                        if target_p.contains(can_reg) {
+                                    if let Some(target_p) = &target_preserves_opt
+                                        && target_p.contains(can_reg) {
                                             continue;
                                         }
-                                    }
                                     if VOLATILE_REGS.contains(&can_reg) && can_reg != "rcx" && can_reg != "rdx" && can_reg != "r8" && can_reg != "r9" {
                                         issues.push(LintIssue::new(
                                             file_id,
@@ -392,9 +390,9 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                 && let (Operand::Reg(dst), Operand::Mem(mem)) = (&inst.operands[0], &inst.operands[1]) {
                                     let can_dst = canonical_reg_name(dst);
                                     known_invalid_pointers.remove(can_dst);
-                                    if dst.eq_ignore_ascii_case("rsp") {
-                                        if let Some((_, offset)) = parse_stack_offset(mem) {
-                                            if offset % 16 != 0 {
+                                    if dst.eq_ignore_ascii_case("rsp")
+                                        && let Some((_, offset)) = parse_stack_offset(mem)
+                                            && offset % 16 != 0 {
                                                 issues.push(LintIssue::new(
                                                     file_id,
                                                     inst.line,
@@ -403,8 +401,6 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                                     2, // Advertencia
                                                 ));
                                             }
-                                        }
-                                    }
                                     if can_dst == "rax" {
                                         if let Some((_, _)) = parse_stack_offset(mem) {
                                             last_lea_local_slot_in_rax = true;
@@ -469,8 +465,8 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                 if let Operand::Mem(dst_mem) = &inst.operands[0] {
                                     let m_low = dst_mem.to_ascii_lowercase();
                                     for alias in &stack_pointer_aliases {
-                                        if m_low.split(&['+', '-', '*', '/', ' ', '[', ']', ':'][..]).any(|tok| canonical_reg_name(tok.trim()) == alias.as_str()) {
-                                            if tracker.allocated_frame_size == 0 {
+                                        if m_low.split(&['+', '-', '*', '/', ' ', '[', ']', ':'][..]).any(|tok| canonical_reg_name(tok.trim()) == alias.as_str())
+                                            && tracker.allocated_frame_size == 0 {
                                                 issues.push(LintIssue::new(
                                                     file_id,
                                                     inst.line,
@@ -480,7 +476,6 @@ impl crate::rules::LintRule for StackFrameTrackerRule {
                                                 ));
                                                 break;
                                             }
-                                        }
                                     }
                                 }
                                 // Escritura en pila: mov [rsp + offset] o [rbp - offset], src
