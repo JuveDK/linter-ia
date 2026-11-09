@@ -92,6 +92,7 @@ impl PeDisasmLinter {
 
         let mut instr = Instruction::default();
         let mut formatted_str = String::with_capacity(64);
+        let mut in_func_block = false;
 
         while decoder.can_decode() {
             decoder.decode_out(&mut instr);
@@ -99,13 +100,21 @@ impl PeDisasmLinter {
             formatter.format(&instr, &mut formatted_str);
 
             let instr_rva = base_rva + (instr.ip() - base_va);
+            let mut line = formatted_str.trim().to_string();
+
+            // Detectar inicio de prólogo canónico para demarcar funciones independientes
+            if line.starts_with("sub rsp,") || line.starts_with("push rbp") || line.starts_with("push rbx") {
+                if !in_func_block {
+                    out.push_str(&format!("sub_{:X}:\n", instr_rva));
+                    in_func_block = true;
+                }
+            }
 
             // Emitir etiqueta local (.fn_X) para referencias internas
             out.push_str(&format!(".fn_{:X}:\n", instr_rva));
 
             // Si es un CALL a una dirección numérica externa/absoluta (ej: call 00000001400BC408h),
-            // normalizarlo para el linter como una llamada externa simbólica para que no falle por desalineación artificial
-            let mut line = formatted_str.trim().to_string();
+            // normalizarlo para el linter como una llamada externa simbólica
             if line.starts_with("call") {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
@@ -116,6 +125,10 @@ impl PeDisasmLinter {
             out.push_str("    ");
             out.push_str(&line);
             out.push('\n');
+
+            if line == "ret" {
+                in_func_block = false;
+            }
         }
 
         out
