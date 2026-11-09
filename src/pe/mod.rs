@@ -100,10 +100,21 @@ impl PeDisasmLinter {
 
             let instr_rva = base_rva + (instr.ip() - base_va);
 
-            // Emitir etiqueta local (.fn_X) para que las funciones no se traten como etiquetas globales sin epílogo
+            // Emitir etiqueta local (.fn_X) para referencias internas
             out.push_str(&format!(".fn_{:X}:\n", instr_rva));
+
+            // Si es un CALL a una dirección numérica externa/absoluta (ej: call 00000001400BC408h),
+            // normalizarlo para el linter como una llamada externa simbólica para que no falle por desalineación artificial
+            let mut line = formatted_str.trim().to_string();
+            if line.starts_with("call") {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
+                    line = format!("call ext_api_{}", parts[1]);
+                }
+            }
+
             out.push_str("    ");
-            out.push_str(formatted_str.trim());
+            out.push_str(&line);
             out.push('\n');
         }
 
