@@ -1,4 +1,4 @@
-# Plan Maestro Definitivo: Linter ASM Quirúrgico de Silicio, Simplificador y Asistente (Rust + MEMORIAx)
+# MAPA Maestro Definitivo: Linter ASM Quirúrgico de Silicio, Simplificador y Asistente (Rust + MEMORIAx)
 
 Sistema de análisis estático, rastreo de ciclo de vida de variables locales, simplificación, autofix y generación de código de ultra-alto rendimiento para **x86/x64 Assembly (NASM / MASM / FASM)** implementado en **Rust nativo puro**. Integra conexión directa por **Zero-Copy SHM** a **MEMORIAx v3.0**, un catálogo exhaustivo de **reglas de silicio/ABI (respaldadas por los manuales de Agner Fog e Intel/AMD)**, un **Manifiesto Anti-Bypass de Silicio**, un motor de **simplificación peephole**, una **biblioteca de bloques canónicos pre-certificados** y un **rastreador dinámico de variables no estáticas en pila y registros**.
 
