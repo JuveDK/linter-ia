@@ -40,12 +40,17 @@ En desarrollo de bajo nivel, los *bypasses* cosméticos y la adopción ciega de 
 
 ## 2. Pilares del Sistema
 
-0. **Arquitectura Políglota Unificada de Doble Capa:** Unificación en un solo binario del análisis de Ensamblador x64, binarios PE64, Rust (.rs) con inspección anidada de sm!, y Go (.go) con escape analysis y control de concurrencia, más orquestación transparente de Clippy y golangci-lint.
-
+0. **Arquitectura Políglota Unificada de Doble Capa:** Unificación en un solo binario del análisis de Ensamblador x64, binarios PE64, Rust (.rs) con inspección anidada de `asm!`, y Go (.go) con escape analysis y control de concurrencia, más orquestación transparente de Clippy y golangci-lint con aislamiento estricto por archivo.
 
 1. **Linter Quirúrgico de Silicio:** Detección matemática de crashes de hardware, alineación de pila, contratos ABI, macro-fusión (`0x004D`), recargas redundantes tras fallthrough (`0x004C`), dispersión de memoria (`0x003B`), shadow space y transiciones AVX con `vzeroupper`.
-2. **Motor Autofix Quirúrgico (`--fix`):** Corrección automática de silicio sin alterar la lógica de negocio (inyección de `cld`, `align 32` en cabeceras de loops y `vzeroupper` antes de `ret`).
-3. **Rastreador de Variables Locales / Marco de Pila:** Monitoreo dinámico de ranuras en pila y registros volátiles vivos.
+2. **Motor Autofix Quirúrgico (`--fix`):** 
+   - **Delimitación Estricta de Silicio:** Diseñado con rigor matemático. Solo aplica **3 transformaciones de silicio físicas certificadas**:
+     1. Inyección de `cld` (`0x0032`) previo a instrucciones de cadena.
+     2. Inyección de `align 32` (`0x004A`) en cabeceras de bucle.
+     3. Inyección de `vzeroupper` (`0x0047`) antes de `ret` tras estado AVX sucio.
+   - **No-Intervención en la ABI:** NUNCA altera convenciones humanas ni paquetes de terceros; emite advertencias informativas (`0x000B`) para que la IA decida la arquitectura.
+   - **Guarda Anti-Corrupción:** Bloqueo absoluto de `--fix` sobre binarios PE (`.exe`/`.dll`).
+3. **Rastreador de Variables Locales / Marco de Pila:** Monitoreo dinámico de ranuras en pila con validación de rango continuo (`offset >= s.offset && offset < s.offset + size`), exención legítima de shadow space/argumentos del llamador (`[rsp + 28h..]`) y retención de marco ante retornos múltiples.
 4. **Simplificador de Microarquitectura (*Peephole Optimizer*):** Reemplazo de instrucciones lentas por primitivas óptimas de hardware.
 5. **Bloques Canónicos Certificados (*Snippets de Silicio*):** Plantillas libres de defectos para llamadas, memoria compartida y copias SIMD.
 6. **Interoperabilidad Zero-Copy SHM:** Conexión ultrarrápida con `MEMORIAx v3.0`.
@@ -54,12 +59,12 @@ En desarrollo de bajo nivel, los *bypasses* cosméticos y la adopción ciega de 
 
 ---
 
-## 3. Catálogo de Reglas y Novedades de la Upgrade 1
+## 3. Catálogo de Reglas y Novedades (Upgrades 1 a 4)
 
 ### Grupo I: Convención Win64 ABI & Contratos de Función
-* `0x0001` - **`StackMisaligned`**: Pila desalineada a 16 bytes previa a `call` (`RSP & 0xF != 0`).
-* `0x0002` - **`MissingShadowSpace`**: Omitir los 32 bytes de shadow space (`sub rsp, 28h`).
-* `0x0003` - **`NonVolatileClobber`**: Sobrescribir registros no-volátiles sin resguardo ni contrato `@asmlint:preserves`.
+* `0x0001` - **`StackMisaligned`**: Pila desalineada a 16 bytes previa a `call` (`RSP & 0xF != 0`). *Exenta en llamadas a APIs terminales (`ExitProcess`, `TerminateProcess`).*
+* `0x0002` - **`MissingShadowSpace`**: Omitir los 32 bytes de shadow space (`sub rsp, 28h`). *Exenta en llamadas a APIs terminales.*
+* `0x0003` - **`NonVolatileClobber`**: Sobrescribir registros no-volátiles sin resguardo ni contrato `@asmlint:preserves`. *Inhibido en subrutinas `@asmlint:pure_kernel`.*
 * `0x0004` - **`MissingNonVolatileRestore`**: `push` de no-volátil sin su respectivo `pop` antes de `ret`.
 * `0x0005` - **`UnbalancedStackOnRet`**: Retornar con desfase acumulado en `rsp`.
 * `0x0006` - **`RedundantShadowAllocation`**: Múltiples asignaciones de shadow space consecutivas.
@@ -67,15 +72,24 @@ En desarrollo de bajo nivel, los *bypasses* cosméticos y la adopción ciega de 
 * `0x0008` - **`MissingFunctionEpilogue`**: Función que carece de `ret` o salto terminal.
 * `0x0009` - **`CalleeArgumentClobber`**: Reutilizar `rcx, rdx, r8, r9` tras un `call` convencional no anotado.
 * `0x000A` - **`InvalidRetImmediate`**: Uso de `ret N` en modo de 64 bits.
-* `0x000B` - **`ExternalAbiBoundary`** *(Nuevo)*: Llamada a API externa de Microsoft documentada para que la IA decida si ignora la convención o la recrea de forma autónoma.
+* `0x000B` - **`ExternalAbiBoundary`**: Llamada a API externa de Microsoft documentada para que la IA decida si ignora la convención o la recrea de forma autónoma.
+
+### Grupo II: Flujo de Control y Saltos
+* `0x0020` - **`JumpWithoutComparison`**: Salto condicional sin comparación previa. *Tolerante a reordenamiento de LLVM/rustc (`mov`/`lea` intermedios) y saltos encadenados mediante seguimiento de `last_flag_setter`.*
 
 ### Grupo V: Operandos, Memoria y Punteros
-* `0x003B` - **`StridedScatterOverhead`** *(Nuevo)*: Operandos de memoria con escala o desplazamiento mayor a 4096 bytes (límite de página) dentro de bucles cerrados sin prefetching previo.
+* `0x001A` - **`UninitializedStackRead`**: Lectura de ranura no inicializada. *Evaluación por rango continuo para escrituras SIMD y estructuras compuestas.*
+* `0x001B` - **`StackFrameOutOfBounds`**: Escritura o lectura fuera del marco. *Exención legal de shadow space y zona de parámetros del llamador en funciones hoja.*
+* `0x003A` - **`RipRelativeDisplacementOverflow`**: Desplazamiento RIP relativo fuera de rango.
+* `0x003B` - **`StridedScatterOverhead`**: Operandos de memoria con escala o desplazamiento mayor a 4096 bytes dentro de bucles cerrados sin prefetch.
+* `0x003C` - **`ZeroedPointerDereference`**: Desreferencia de registro en cero. *Corte estricto de propagación en ret, jmp, ud2 y call.*
 
 ### Grupo VI: Optimización de Microarquitectura
+* `0x0047` - **`MissingVzeroupper`**: Transición de código AVX a SSE sin `vzeroupper` (Auto-reparable con `--fix`).
 * `0x0049` - **`BrokenMacroFusion`**: Instrucciones intermedias que rompen el par de decodificación rápida `cmp/test` + `jcc`.
-* `0x004C` - **`RedundantReloadAfterFallthrough`** *(Nuevo)*: Recarga innecesaria del mismo registro desde el mismo origen tras bifurcación o fallthrough en menos de 4 ciclos.
-* `0x004D` - **`MacroFusionHazard`** *(Nuevo)*: Instrucción neutral que no modifica flags (`mov`, `lea`, `nop`) colocada entre `cmp/test` y `jcc`, impidiendo la fusión en el front-end de la CPU y duplicando slots en el ROB.
+* `0x004A` - **`UnpaddedLoopTarget`**: Cabecera de bucle desalineada a 32 bytes (Auto-reparable con `--fix`).
+* `0x004C` - **`RedundantReloadAfterFallthrough`**: Recarga innecesaria del mismo registro desde el mismo origen tras bifurcación o fallthrough en menos de 4 ciclos.
+* `0x004D` - **`MacroFusionHazard`**: Instrucción neutral que no modifica flags (`mov`, `lea`, `nop`) colocada entre `cmp/test` y `jcc`, impidiendo la fusión en el front-end de la CPU y duplicando slots en el ROB.
 
 ---
 
@@ -85,6 +99,7 @@ Para proyectos bare-metal o recreación pura sin intervención ajena:
 ```nasm
 ; @asmlint:pure_simd
 ; @asmlint:preserves rbx, r12, rdx
+; @asmlint:pure_kernel
 asm_custom_kernel:
     ; el linter no emitirá falsos positivos de Win64 estándar
     ret
@@ -92,19 +107,17 @@ asm_custom_kernel:
 
 ---
 
-## 5. Hoja de Ruta y Mejora Arquitectónica: Desensamblador Autónomo de Silicio (Anti-Adivinación en Binarios Stripped)
+## 5. Arquitectura Implementada en Upgrade 4: Motor de Grafo de Silicio (CFG + CALL-Graph)
 
-### El Problema de Silicio Identificado: "El desensamblador del linter tiene que adivinar"
-Al analizar binarios compilados PE64 enlazados con herramientas mínimas como **GoLink** (que omiten las tablas de desenrollado `.pdata`/`.xdata` de Win64) o ejecutables stripped:
-1. **Falsa acumulación de marcos de pila (`0x0005`)**: Si una subrutina hoja omite un prólogo estándar `push rbp / sub rsp`, el linter une el flujo con la función adyacente y acumula desplazamientos de pila erróneos al encontrar `ret`.
-2. **Falsos positivos de clobber no-volátil (`0x0003`) y argumentos (`0x0009`)**: Las subrutinas privadas internas reutilizan registros volátiles o registros no-volátiles ya resguardados por la función invocadora, pero al desensamblar sin mapa de símbolos se auditan bajo el supuesto de que son funciones públicas exportadas de la ABI Win64.
-
-### Especificación de Mejora: Motor de Grafo de Flujo (CFG + CALL-Graph)
+### Estado: IMPLEMENTADO Y CERTIFICADO EN PRODUCCIÓN
 Para eliminar por completo la heurística y garantizar precisión matemática en binarios sin `.pdata`:
 1. **Reconstructor de Grafo de Llamadas (Fase 1 - Pre-escaneo)**:
    - Indexar todos los destinos numéricos de instrucciones `CALL` y el `EntryPoint` del PE como raíces de funciones genuinas.
+   - Detección de firmas de prólogo contiguas sin relleno NOP.
 2. **Clasificador de Ámbito (Público vs Subrutina Privada)**:
    - Las funciones raíz (`EntryPoint`, exports) exigen estricto cumplimiento de Win64 ABI (`RSP % 16 == 0`, shadow space de 32 bytes).
    - Las subrutinas identificadas como privadas heredan automáticamente el contrato `@asmlint:pure_kernel` (cero advertencias por manipulación interna de argumentos o registros volátiles).
 3. **Delimitación Estricta por Bloques Básicos (CFG Terminator)**:
    - El fin de una subrutina queda matemáticamente sellado por instrucciones terminales incondicionales (`ret`, `jmp` exterior, `ud2`), aislando su estado de pila del siguiente bloque.
+4. **Mapeo IAT y Resolución RIP-Relative**:
+   - Resolución de llamadas indirectas vía ranuras IAT (`base_iat_rva + idx * 8`) y corrección de la suma doble de `next_ip`.

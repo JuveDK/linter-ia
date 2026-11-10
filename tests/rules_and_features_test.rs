@@ -322,3 +322,14 @@ fn test_grupo_6_obsolete_microcode_and_unproductive_spin() {
     assert!(error_codes.contains(&WARN_UNPRODUCTIVE_SPIN_LOOP), "Debe detectar UnproductiveSpinLoop");
     assert!(error_codes.contains(&WARN_HEAVY_MICROCODE_SERIALIZATION), "Debe detectar HeavyMicrocodeSerialization");
 }
+
+#[test]
+fn test_clean_canonical_pe_binary() {
+    let path = std::path::Path::new(r"D:\PROYECTOS IA\LLM-MOA\LLM-PENTO-MOA\bin\LLM_PENTO_MOA.exe");
+    if path.exists() {
+        let linter = asmlint::pe::PeDisasmLinter::new();
+        let (issues, _asm) = linter.lint_pe_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let crit_errors: Vec<_> = issues.iter().filter(|i| i.severity == 1).collect();
+        assert_eq!(crit_errors.len(), 0, "LLM_PENTO_MOA.exe debe tener 0 errores críticos de silicio: {:?}", crit_errors);
+    }
+}

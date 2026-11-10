@@ -270,6 +270,10 @@ fn main() {
 
     
     if is_fix_mode {
+        if is_pe {
+            eprintln!("[asmlint --fix] El modo --fix opera exclusivamente sobre código fuente (.asm), no sobre binarios ejecutables PE.");
+            return;
+        }
         let source_str = String::from_utf8_lossy(&source).to_string();
         let mut fix_count = 0;
 

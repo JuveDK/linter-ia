@@ -45,8 +45,7 @@ impl PeDisasmLinter {
         let mut accumulated_asm = String::new();
 
         // 1. Extraer el mapa de funciones de la sección .pdata (RUNTIME_FUNCTION: 12 bytes cada una)
-        // struct RuntimeFunction { begin_rva: u32, end_rva: u32, unwind_info_rva: u32 }
-        let mut functions: Vec<(u64, u64)> = Vec::new();
+        let mut pdata_functions: Vec<u64> = Vec::new();
 
         if let Some(pdata_sec) = pe.sections.iter().find(|s| s.name().unwrap_or("").starts_with(".pdata")) {
             let offset = pdata_sec.pointer_to_raw_data as usize;
@@ -59,49 +58,34 @@ impl PeDisasmLinter {
                     let begin_rva = u32::from_le_bytes(pdata_bytes[entry_offset..entry_offset + 4].try_into().unwrap_or([0; 4])) as u64;
                     let end_rva = u32::from_le_bytes(pdata_bytes[entry_offset + 4..entry_offset + 8].try_into().unwrap_or([0; 4])) as u64;
                     if begin_rva < end_rva {
-                        functions.push((begin_rva, end_rva));
+                        pdata_functions.push(begin_rva);
                     }
                 }
             }
         }
 
-        // Si .pdata contiene funciones registradas, auditamos función por función de forma aislada
-        if !functions.is_empty() {
-            // Localizar la sección ejecutable principal (.text)
-            for (begin_rva, end_rva) in functions {
-                // Encontrar a qué sección pertenece la función
-                if let Some(sec) = pe.sections.iter().find(|s| {
-                    let s_start = s.virtual_address as u64;
-                    let s_size = if s.virtual_size > 0 { s.virtual_size as u64 } else { s.size_of_raw_data as u64 };
-                    begin_rva >= s_start && begin_rva < s_start + s_size
-                }) {
-                    let sec_rva = sec.virtual_address as u64;
-                    let raw_offset = sec.pointer_to_raw_data as usize;
-                    let func_offset_in_sec = (begin_rva - sec_rva) as usize;
-                    let func_len = (end_rva - begin_rva) as usize;
-
-                    let start_in_file = raw_offset + func_offset_in_sec;
-                    let end_in_file = start_in_file + func_len;
-
-                    if end_in_file <= bytes.len() {
-                        let func_bytes = &bytes[start_in_file..end_in_file];
-                        let func_va = image_base + begin_rva;
-
-                        let asm_text = self.disassemble_single_function(func_bytes, func_va, begin_rva);
-                        accumulated_asm.push_str(&asm_text);
-                        let mut parser = Parser::new(asm_text.as_bytes());
-                        let parsed_lines = parser.parse_all();
-
-                        let issues = self.engine.analyze(1, &parsed_lines);
-                        total_issues.extend(issues);
+        // 2. Construir mapa riguroso de IAT Slot RVA -> Nombre de API
+        let mut iat_to_name: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        if let Some(import_data) = &pe.import_data {
+            let mut imp_cursor = 0;
+            for desc in &import_data.import_data {
+                let base_iat_rva = desc.import_directory_entry.import_address_table_rva as u64;
+                for (idx, _entry) in desc.import_address_table.iter().enumerate() {
+                    let slot_rva = base_iat_rva + (idx as u64 * 8);
+                    if let Some(imp) = pe.imports.get(imp_cursor) {
+                        iat_to_name.insert(slot_rva, imp.name.to_string());
+                        imp_cursor += 1;
                     }
                 }
             }
-
-            return Ok((total_issues, accumulated_asm));
+        }
+        for imp in &pe.imports {
+            iat_to_name.entry(imp.rva as u64).or_insert_with(|| imp.name.to_string());
         }
 
-        // Fallback: Si no tiene .pdata, recorrer las secciones ejecutables completas (.text)
+        // 3. Recorrer las secciones ejecutables completas (.text) con el grafo unificado
+        let entry_rva = pe.entry as u64;
+        let mut line_offset: u32 = 0;
         for section in &pe.sections {
             let is_executable = (section.characteristics & 0x20000000) != 0;
             if !is_executable {
@@ -123,69 +107,25 @@ impl PeDisasmLinter {
             let sec_va = image_base + section.virtual_address as u64;
             let sec_rva = section.virtual_address as u64;
 
-            let asm_text = self.disassemble_section(sec_bytes, sec_va, sec_rva);
-            accumulated_asm.push_str(&asm_text);
+            let asm_text = self.disassemble_section(sec_bytes, sec_va, sec_rva, entry_rva, image_base, &iat_to_name, &pdata_functions);
             let mut parser = Parser::new(asm_text.as_bytes());
             let parsed_lines = parser.parse_all();
 
-            let section_issues = self.engine.analyze(1, &parsed_lines);
+            let mut section_issues = self.engine.analyze(1, &parsed_lines);
+            for issue in &mut section_issues {
+                issue.line_number += line_offset;
+            }
+            line_offset += asm_text.lines().count() as u32;
+            accumulated_asm.push_str(&asm_text);
             total_issues.extend(section_issues);
         }
 
         Ok((total_issues, accumulated_asm))
     }
 
-    /// Desensambla una función aislada delimitada por la tabla .pdata
-    fn disassemble_single_function(&self, bytes: &[u8], base_va: u64, base_rva: u64) -> String {
-        let mut decoder = Decoder::with_ip(64, bytes, base_va, DecoderOptions::NONE);
-        let mut formatter = MasmFormatter::new();
-        formatter.options_mut().set_uppercase_hex(true);
-        formatter.options_mut().set_first_operand_char_index(8);
-
-        let mut out = String::with_capacity(bytes.len() * 4);
-        out.push_str("default rel\nsection .text\n");
-        out.push_str(&format!("fn_{:X}:\n", base_rva));
-
-        let mut instr = Instruction::default();
-        let mut formatted_str = String::with_capacity(64);
-
-        while decoder.can_decode() {
-            decoder.decode_out(&mut instr);
-            formatted_str.clear();
-            formatter.format(&instr, &mut formatted_str);
-
-            let instr_rva = base_rva + (instr.ip() - base_va);
-            let mut line_buf = String::with_capacity(64);
-            line_buf.push_str(formatted_str.trim());
-            let mut line = line_buf;
-
-            // Etiqueta local (.lbl_X) con punto inicial para que la ABI Win64 entienda que son bifurcaciones internas de la misma función
-            out.push_str(&format!(".lbl_{:X}:\n", instr_rva));
-
-            if line.starts_with("call") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
-                    line = format!("call ext_api_{}", parts[1]);
-                }
-            } else if line.starts_with('j') {
-                let target = instr.near_branch_target();
-                if target != 0 && target >= base_va {
-                    let target_rva = base_rva + (target - base_va);
-                    let mn = line.split_whitespace().next().unwrap_or("jmp");
-                    line = format!("{} .lbl_{:X}", mn, target_rva);
-                }
-            }
-
-            out.push_str("    ");
-            out.push_str(&line);
-            out.push('\n');
-        }
-
-        out
-    }
-
     /// Convierte bytes crudos de una sección ejecutable en código ensamblador normalizado
-    fn disassemble_section(&self, bytes: &[u8], base_va: u64, base_rva: u64) -> String {
+    #[allow(clippy::too_many_arguments)]
+    fn disassemble_section(&self, bytes: &[u8], base_va: u64, base_rva: u64, entry_rva: u64, image_base: u64, iat_to_name: &std::collections::HashMap<u64, String>, pdata_functions: &[u64]) -> String {
         let mut decoder = Decoder::with_ip(64, bytes, base_va, DecoderOptions::NONE);
         let mut formatter = MasmFormatter::new();
         formatter.options_mut().set_uppercase_hex(true);
@@ -197,39 +137,115 @@ impl PeDisasmLinter {
         let mut instr = Instruction::default();
         let sec_end_va = base_va + bytes.len() as u64;
 
-        // Fase 1: Descubrimiento de funciones por Grafo de Llamadas (CALL-Graph) y prólogos
-        let mut fn_entry_points: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        fn_entry_points.insert(base_rva);
+        let mut thunk_map: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
 
+        // Pre-Pase: Descubrir todos los thunks IAT en la sección
+        let mut pre_decoder = Decoder::with_ip(64, bytes, base_va, DecoderOptions::NONE);
+        let mut temp_instr = Instruction::default();
+        while pre_decoder.can_decode() {
+            pre_decoder.decode_out(&mut temp_instr);
+            let instr_rva = base_rva + (temp_instr.ip() - base_va);
+            if temp_instr.mnemonic() == iced_x86::Mnemonic::Jmp && temp_instr.is_ip_rel_memory_operand() {
+                let mem_va = temp_instr.ip_rel_memory_address();
+                let mem_rva = mem_va.saturating_sub(image_base);
+                if let Some(api_name) = iat_to_name.get(&mem_rva) {
+                    thunk_map.insert(instr_rva, api_name.clone());
+                }
+            }
+        }
+
+        // Fase 1: Descubrimiento de funciones por Grafo de Llamadas (CALL-Graph), .pdata y prólogos
+        let mut fn_entry_points: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+
+        if entry_rva >= base_rva && entry_rva < sec_end_va {
+            fn_entry_points.insert(entry_rva);
+        } else {
+            fn_entry_points.insert(base_rva);
+        }
+
+        for &p_rva in pdata_functions {
+            if p_rva >= base_rva && p_rva < sec_end_va {
+                fn_entry_points.insert(p_rva);
+            }
+        }
+
+        let mut jump_targets: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pass1_decoder = Decoder::with_ip(64, bytes, base_va, DecoderOptions::NONE);
-        let mut prev_was_term = false;
 
         while pass1_decoder.can_decode() {
-            pass1_decoder.decode_out(&mut instr);
-            let instr_rva = base_rva + (instr.ip() - base_va);
-            let mn = instr.mnemonic();
+            pass1_decoder.decode_out(&mut temp_instr);
+            let target = temp_instr.near_branch_target();
+            if target >= base_va && target < sec_end_va {
+                let target_rva = base_rva + (target - base_va);
+                let mn = temp_instr.mnemonic();
+                if mn == iced_x86::Mnemonic::Call {
+                    if let Some(api_name) = thunk_map.get(&target_rva) {
+                        let a_low = api_name.to_ascii_lowercase();
+                        if !a_low.contains("exitprocess") && !a_low.contains("terminateprocess") {
+                            fn_entry_points.insert(target_rva);
+                        }
+                    } else {
+                        fn_entry_points.insert(target_rva);
+                    }
+                } else {
+                    jump_targets.insert(target_rva);
+                }
+            }
+        }
 
+        // Pase 1b: Detectar límites de funciones tras ret o padding
+        let mut pass1b_decoder = Decoder::with_ip(64, bytes, base_va, DecoderOptions::NONE);
+        let mut prev_was_ret = false;
+        let mut had_pad_after_ret = false;
+
+        while pass1b_decoder.can_decode() {
+            pass1b_decoder.decode_out(&mut temp_instr);
+            let instr_rva = base_rva + (temp_instr.ip() - base_va);
+            let mn = temp_instr.mnemonic();
+
+            let mut is_exit_call = false;
             if mn == iced_x86::Mnemonic::Call {
-                let target = instr.near_branch_target();
+                let target = temp_instr.near_branch_target();
                 if target >= base_va && target < sec_end_va {
                     let target_rva = base_rva + (target - base_va);
-                    fn_entry_points.insert(target_rva);
+                    if let Some(api_name) = thunk_map.get(&target_rva) {
+                        let a_low = api_name.to_ascii_lowercase();
+                        if a_low.contains("exitprocess") || a_low.contains("terminateprocess") {
+                            is_exit_call = true;
+                        }
+                    }
                 }
             }
 
-            let is_term = mn == iced_x86::Mnemonic::Ret || mn == iced_x86::Mnemonic::Jmp;
+            let is_ret = mn == iced_x86::Mnemonic::Ret || mn == iced_x86::Mnemonic::Ud2;
             let is_pad = mn == iced_x86::Mnemonic::Nop || mn == iced_x86::Mnemonic::Int3;
+            let is_prologue_inst = mn == iced_x86::Mnemonic::Push || (mn == iced_x86::Mnemonic::Sub && temp_instr.op0_register() == iced_x86::Register::RSP);
 
-            if prev_was_term && !is_pad {
-                fn_entry_points.insert(instr_rva);
+            if prev_was_ret {
+                if is_pad {
+                    had_pad_after_ret = true;
+                } else {
+                    if had_pad_after_ret || is_prologue_inst || !jump_targets.contains(&instr_rva) {
+                        fn_entry_points.insert(instr_rva);
+                    }
+                    prev_was_ret = false;
+                    had_pad_after_ret = false;
+                }
             }
 
-            if is_term {
-                prev_was_term = true;
-            } else if !is_pad {
-                prev_was_term = false;
+            if is_ret || is_exit_call {
+                prev_was_ret = true;
+                had_pad_after_ret = false;
             }
         }
+
+        let sorted_fns: Vec<u64> = fn_entry_points.iter().copied().collect();
+        let find_func = |rva: u64| -> u64 {
+            match sorted_fns.binary_search(&rva) {
+                Ok(idx) => sorted_fns[idx],
+                Err(idx) => if idx > 0 { sorted_fns[idx - 1] } else { sorted_fns[0] },
+            }
+        };
 
         let mut formatted_str = String::with_capacity(64);
 
@@ -243,9 +259,18 @@ impl PeDisasmLinter {
             line_buf.push_str(formatted_str.trim());
             let mut line = line_buf;
 
+            let current_func = find_func(instr_rva);
+
             // Demarcar inicio de función si fue detectada en Fase 1
             if fn_entry_points.contains(&instr_rva) {
-                out.push_str(&format!("sub_{:X}:\n", instr_rva));
+                if let Some(api_name) = thunk_map.get(&instr_rva) {
+                    out.push_str(&format!("ext_api_{}:\n", api_name));
+                } else {
+                    if instr_rva != entry_rva {
+                        out.push_str("; @asmlint:pure_kernel\n");
+                    }
+                    out.push_str(&format!("sub_{:X}:\n", instr_rva));
+                }
             }
 
             // Emitir etiqueta local (.fn_X) para referencias internas
@@ -257,7 +282,11 @@ impl PeDisasmLinter {
                 let target = instr.near_branch_target();
                 if target >= base_va && target < sec_end_va {
                     let target_rva = base_rva + (target - base_va);
-                    line = format!("call sub_{:X}", target_rva);
+                    if let Some(api_name) = thunk_map.get(&target_rva) {
+                        line = format!("call ext_api_{}", api_name);
+                    } else {
+                        line = format!("call sub_{:X}", target_rva);
+                    }
                 } else {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
@@ -268,11 +297,17 @@ impl PeDisasmLinter {
                 let target = instr.near_branch_target();
                 if target >= base_va && target < sec_end_va {
                     let target_rva = base_rva + (target - base_va);
+                    let target_func = find_func(target_rva);
                     let mn = line.split_whitespace().next().unwrap_or("jmp");
-                    if mn == "jmp" && fn_entry_points.contains(&target_rva) {
-                        line = format!("jmp sub_{:X}", target_rva);
-                    } else {
+
+                    if let Some(api_name) = thunk_map.get(&target_rva) {
+                        line = format!("{} ext_api_{}", mn, api_name);
+                    } else if fn_entry_points.contains(&target_rva) {
+                        line = format!("{} sub_{:X}", mn, target_rva);
+                    } else if target_func == current_func {
                         line = format!("{} .fn_{:X}", mn, target_rva);
+                    } else {
+                        line = format!("{} sub_{:X}.fn_{:X}", mn, target_func, target_rva);
                     }
                 }
             }

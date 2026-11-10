@@ -25,23 +25,38 @@ impl GoLinter {
     /// Auditoría nativa de patrones críticos en Go
     fn audit_silicon_go(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
         let lines: Vec<&str> = content.lines().collect();
-        let mut inside_loop = false;
-        let mut loop_depth = 0;
+        let mut loop_stack: Vec<usize> = Vec::new();
+        let mut current_brace_depth: usize = 0;
+        let mut pending_loop = false;
 
         for (idx, line) in lines.iter().enumerate() {
             let line_num = (idx + 1) as u32;
             let trimmed = line.trim();
 
-            if trimmed.starts_with("for ") || trimmed.starts_with("for {") {
-                inside_loop = true;
-                loop_depth += 1;
+            let starts_loop = trimmed.starts_with("for ") || trimmed.starts_with("for {") || trimmed.starts_with("for{");
+            if starts_loop {
+                pending_loop = true;
             }
-            if trimmed.contains('}') && loop_depth > 0 {
-                loop_depth -= 1;
-                if loop_depth == 0 {
-                    inside_loop = false;
+
+            let (opens, closes) = crate::polyglot::rust_engine::RustLinter::count_braces(line);
+
+            for _ in 0..closes {
+                if let Some(&depth) = loop_stack.last()
+                    && current_brace_depth <= depth {
+                        loop_stack.pop();
+                    }
+                current_brace_depth = current_brace_depth.saturating_sub(1);
+            }
+
+            for _ in 0..opens {
+                current_brace_depth += 1;
+                if pending_loop {
+                    loop_stack.push(current_brace_depth);
+                    pending_loop = false;
                 }
             }
+
+            let inside_loop = !loop_stack.is_empty();
 
             // Regla: Lanzamiento de goroutine dentro de un bucle sin aislar variables
             // Si la llamada anónima no recibe parámetros (go func() {...}()), captura el contexto del bucle

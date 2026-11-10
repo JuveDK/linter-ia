@@ -143,6 +143,7 @@ impl AdversarialRunner {
             let title_w: Vec<u16> = OsStr::new(title_str).encode_wide().chain(once(0)).collect();
             let msg_w: Vec<u16> = OsStr::new(&msg_str).encode_wide().chain(once(0)).collect();
 
+            // SAFETY: Invocación modal Win32 para notificación al usuario
             unsafe {
                 MessageBoxW(
                     std::ptr::null_mut(),

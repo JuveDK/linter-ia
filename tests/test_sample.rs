@@ -1,3 +1,4 @@
+#![allow(unused_mut, unused_variables)]
 // Test fixture para validar auditoría de Rust + ASM embebido
 pub fn test_performance_and_embedded() {
     let mut items = vec![1, 2, 3];

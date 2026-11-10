@@ -15,21 +15,26 @@ Esta habilidad permite a cualquier IA en Antigravity verificar matemáticamente 
 >      ```nasm
 >      ; @asmlint:pure_simd
 >      ; @asmlint:preserves rbx, r12, rdx
+>      ; @asmlint:pure_kernel
 >      mi_kernel_vectorial:
 >      ```
-> 2. En código **Rust (`.rs`)**:
->    - Audita clones en bucles calientes (`RUST_HOT_PATH_CLONE`), allocations dinámicas de Heap (`RUST_HOT_PATH_HEAP_ALLOC`), bloques `unsafe` sin contrato `// SAFETY:` y analiza de forma anidada cualquier bloque ensamblador dentro de `asm!(...)`.
-> 3. En código **Go (`.go`)**:
+> 2. **Política de Auto-Reparación Segura (`asmlint_fix` / `--fix`)**:
+>    - El autofix automático está deliberadamente restringido a **3 reglas de silicio de hardware** (`cld`, `align 32`, `vzeroupper`).
+>    - NUNCA repara ni altera la ABI humana ni paquetes de terceros para no invalidar las decisiones de diseño; en su lugar, advierte a la IA para que decida la arquitectura.
+>    - Bloqueo total de autofix en binarios ejecutables PE.
+> 3. En código **Rust (`.rs`)**:
+>    - Audita clones en bucles calientes (`RUST_HOT_PATH_CLONE`), allocations dinámicas de Heap (`RUST_HOT_PATH_HEAP_ALLOC`), bloques `unsafe` sin contrato `// SAFETY:` y analiza de forma anidada cualquier bloque ensamblador dentro de `asm!(...)` con aislamiento estricto por archivo.
+> 4. En código **Go (`.go`)**:
 >    - Audita captura de variables en goroutines (`GO_LOOP_GOROUTINE_CAPTURE`), canales sin búfer con riesgo de fuga (`GO_UNBUFFERED_CHAN_LEAK_RISK`), omisiones ciegas de error (`GO_UNCHECKED_ERROR`) y slices no predimensionados.
-> 4. En binarios ejecutables **PE64 (`.exe` / `.dll`)**:
->    - Desensambla funciones reales mediante `.pdata` de Win64 y emite un resumen ejecutivo anti-alucinaciones, aclarando que las notas de silicio corresponden a padding NOP/INT3 del compilador.
+> 5. En binarios ejecutables **PE64 (`.exe` / `.dll`)**:
+>    - Reconstrucción de subrutinas sin adivinación mediante **Grafo de Llamadas (CFG + CALL-Graph)**, mapeo IAT (`ext_api_X`), resolución de saltos RIP-relative y exención de APIs terminales (`ExitProcess`).
 
 ## 🛠️ Herramientas MCP Disponibles
 
 1. **`asmlint_scan`**:
    - Escanea un archivo fuente `.asm`, `.rs`, `.go`, o un binario ejecutable PE (`.exe` o `.dll`), o un string de código fuente al vuelo.
-   - En binarios PE: extrae funciones aisladas mediante la tabla de excepciones `.pdata` de Win64 y analiza desensamblado nativo x64.
-   - Aplica las reglas de silicio: Win64 ABI, ciclo de vida de variables en pila, directivas, saltos/flags, operandos, microarquitectura AVX/XMM, macro-fusión (0x004D), recargas tras fallthrough (0x004C), dispersión en saltos de página (0x003B) y concurrencia.
+   - En binarios PE: extrae funciones mediante tabla `.pdata` o mediante Grafo de Llamadas bifásico (CALL-Graph) si carece de metadatos (GoLink/stripped).
+   - Aplica las reglas de silicio: Win64 ABI, ciclo de vida de variables en pila, directivas, saltos/flags (tolerante a reordenamiento de LLVM), operandos, microarquitectura AVX/XMM, macro-fusión (0x004D), recargas tras fallthrough (0x004C), dispersión en saltos de página (0x003B) y concurrencia.
    - Parámetros:
      - `file_path`: Ruta absoluta al archivo `.asm`, `.rs`, `.go`, `.exe` o `.dll`.
      - `asm_code`: Código ensamblador en texto (si no hay archivo).
@@ -37,7 +42,7 @@ Esta habilidad permite a cualquier IA en Antigravity verificar matemáticamente 
      - `shm_sync`: `true` para depositar diagnósticos en `Local\MEMORIAx_SHM`.
 
 2. **`asmlint_fix`**:
-   - Aplica autofix de microarquitectura y silicio directamente sobre el archivo `.asm`:
+   - Aplica autofix de microarquitectura y silicio directamente sobre archivos fuente `.asm` (bloqueado en PE):
      - Inserción de `cld` antes de instrucciones de cadena (`0x0032`).
      - Inserción de `align 32` antes de etiquetas de loop (`0x004A`).
      - Inserción de `vzeroupper` antes de `ret` tras código AVX/YMM sucio (`0x0047`).

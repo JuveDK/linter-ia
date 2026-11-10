@@ -4,54 +4,58 @@ Sistema de análisis estático, rastreo de ciclo de vida de variables locales, o
 
 ---
 
-## ⚡ Características Principales y Novedades (Upgrade 3: Motor Políglota Unificado)
+## ⚡ Características Principales y Novedades (Upgrade 4: Grafo de Silicio CFG + Motor Políglota)
 
 0. **Arquitectura Políglota Universal (Rust, Go, ASM y PE64)**:
-   - Despacho transparente por extensión y firma binaria: audita .asm, .rs, .go y .exe/.dll con un único ejecutable.
-   - **En Rust (.rs)**: Auditoría de Silicio (clones en bucles, heap allocations ocultas, bloques unsafe indocumentados), inspección cruzada de bloques sm!(...) anidados, y orquestación del 100% de reglas oficiales de Clippy en JSON.
-   - **En Go (.go)**: Detección de fugas de memoria y carreras por captura de goroutines en bucles, canales sin búfer y descarte ciego de errores.
+   - Despacho transparente por extensión y firma binaria: audita `.asm`, `.rs`, `.go` y `.exe`/`.dll` con un único ejecutable.
+   - **En Rust (`.rs`)**: Auditoría de Silicio (clones en bucles, heap allocations ocultas, bloques `unsafe` indocumentados), inspección cruzada de bloques `asm!(...)` anidados, y orquestación del 100% de reglas oficiales de Clippy en JSON con aislamiento estricto por archivo analizado (`belongs_to_current_file`).
+   - **En Go (`.go`)**: Detección de fugas de memoria y carreras por captura de goroutines en bucles, canales sin búfer y descarte ciego de errores.
    - **Resumen Anti-Alucinación para IAs**: Reporte ejecutivo claro que desglosa errores reales frente a bytes de padding NOP/INT3 del compilador.
 
-
-1. **Auditoría Quirúrgica de Binarios Compilados PE (.exe / .dll)**:
+1. **Auditoría Quirúrgica de Binarios Compilados PE (.exe / .dll) con Grafo de Llamadas (CFG + CALL-Graph)**:
    - Detección automática por firma mágica `MZ` de binarios portables ejecutables de 64 bits (`PE64`).
-   - Desensamblado quirúrgico con `goblin` e `iced-x86` (sintaxis MASM).
-   - Extracción de funciones reales mediante la tabla de excepciones de Win64 (`.pdata` / `RUNTIME_FUNCTION` de 12 bytes: `BeginAddress`, `EndAddress`, `UnwindInfoAddress`), aislando cada subrutina y eliminando avalanchas de falsos positivos (>300.000) provocadas por inlining, saltos tail-call y padding (`0xCC`/`0x90`).
-   - Normalización de saltos internos (`.lbl_X`) y resolución limpia de llamadas a APIs externas (`call ext_api_<hex>`).
-   - Permite a `asmlint` auto-auditarse a sí mismo directamente sobre el binario en disco (`asmlint asmlint.exe`) en solo 1.19 segundos.
+   - **Delimitación de Funciones sin NOPs (Bifásica)**: Análisis de llamadas entrantes (`CALL-Graph`) y firmas de prólogo (`push rbx/rsi/rdi`, `sub rsp, N`). Separa con precisión subrutinas contiguas unidas por optimizadores sin relleno intermedio, erradicando falsas acumulaciones de marco de pila (`0x0005` y `0x0004`).
+   - **Mapeo de la IAT (Import Address Table)**: Resolución directa de ranuras IAT (`base_iat_rva + idx * 8`) asociando llamadas indirectas a su API real (`ext_api_ExitProcess`, `ext_api_CloseHandle`, etc.) en lugar de direcciones numéricas crudas.
+   - **Resolución Exacta RIP-Relative**: Eliminación de suma doble en `next_ip`, garantizando cálculo preciso de saltos y llamadas en 64 bits.
+   - **Normalización de Saltos y Ámbitos**: Saltos intra-función etiquetados como `.fn_X` e inter-función como `sub_X.fn_Y`.
+   - **Asignación Automática `@asmlint:pure_kernel`**: Las subrutinas privadas internas son clasificadas automáticamente como kernels de silicio puros, eliminando falsas alarmas de preservación de registros ya resguardados por la función invocadora raíz.
+   - **Certificación en Producción**: Probado sobre binarios de producción (`LLM_PENTO_MOA.exe`), logrando **0 ERRORES CRÍTICOS** (`STATUS: PASS`).
 
 2. **Blindaje de Pila y Operandos contra Vectores Adversariales (100% Block Rate)**:
    - **Desalineación encubierta de RSP (`0x001E`)**: Detección de desplazamientos impares en `lea rsp, [rsp + offset]`.
-   - **Corrupción de zona de pila en funciones hoja (`0x001B`)**: Prohibición estricta de escrituras a `[rsp + N]` o `[rbp - N]` en funciones sin marco asignado (`allocated_frame_size == 0`), respetando la inexistencia de Red Zone en Windows x64.
-   - **Desalineación dinámica con registros (`0x001F` / `0x0037`)**: Rastrear instrucciones `sub rsp, reg` y validar alineación SIMD estricta (16 bytes) para `movaps`, `movapd`, `movdqa`, `vmovaps`.
-   - **Punteros no canónicos en modo usuario (`0x0036` / `0x001B`)**: Detección de accesos a direcciones fijas fuera del espacio canónico de usuario (`> 0x7FFFFFFF0000` o `< 0x10000`).
-   - **Rastreo de alias de puntero de pila**: Neutralización de escrituras indirectas a través de registros secundarios (`mov rdi, rsp; sub rdi, 32; mov [rdi], val`).
+   - **Corrupción de zona de pila en funciones hoja (`0x001B`)**: Prohibición estricta de escrituras a `[rsp + N]` o `[rbp - N]` en funciones sin marco asignado, respetando la inexistencia de Red Zone en Windows x64.
+   - **Acceso Legítimo a Argumentos del Llamador**: Exención para lecturas/escrituras en la zona de parámetros pasada por el llamador (`[rsp + 28h]`, `[rsp + 30h]`, etc.), evitando falsos positivos de desbordamiento de marco.
+   - **Evaluación de Rango Continuo en Estructuras Locales (`0x001A`)**: Verificación por intervalo (`offset >= s.offset && offset < s.offset + size`), permitiendo inicializaciones SIMD en bloque (16/32 bytes) y posterior lectura de subcampos.
+   - **Rastreo y Limpieza de Punteros Inválidos**: Limpieza de registros en transferencias `mov reg, reg`, llamadas y saltos a etiquetas.
+   - **Preservación de Marco ante Múltiples Retornos**: Retención del marco asignado (`prologue_frame_size`) a lo largo de toda la función ante retornos tempranos.
 
 3. **Catálogo de Reglas de Silicio & Contratos de Microarquitectura**:
    - Respaldo estricto de manuales de microarquitectura (Agner Fog, Intel 64/IA-32, AMD64).
-   - Detección de desalineación de pila, shadow space, clobbering de no-volátiles y clobbering de argumentos.
+   - **Tolerancia a Reordenamiento de Instrucciones LLVM (`0x0020 - JumpWithoutComparison`)**: Rastreo de estado activo de EFLAGS (`last_flag_setter`) tolerando instrucciones neutras (`mov`, `lea`) entre `cmp/test` y `jcc`, así como saltos encadenados (`cmp; je; jg`).
+   - **Aislamiento de Registros en Cero (`0x003C - ZeroedPointerDereference`)**: Corte estricto de propagación de estado ante `ret`, `jmp` incondicional, `ud2` y `call`.
+   - **Filtrado de NOPs de Hardware y TEB**: Exclusión de NOPs multibyte (`nop dword ptr [rax]`) y lecturas seguras de TLS/TEB (`gs:[30h]`).
+   - **Exención de APIs Terminales Win64 ABI (`0x0001` / `0x0002`)**: APIs que destruyen el proceso (`ExitProcess`, `TerminateProcess`) quedan exentas de comprobación de alineación de retorno o shadow space.
    - **`0x004C` (`RedundantReloadAfterFallthrough`)**: Detección de registros recargados redundantemente tras bifurcaciones o fallthrough.
    - **`0x004D` (`MacroFusionHazard`)**: Alerta de instrucciones intermedias entre `cmp/test` y `jcc` que impiden la fusión de micro-ops en decodificadores Intel/AMD.
    - **`0x003B` (`StridedScatterOverhead`)**: Alerta de accesos de memoria con saltos de página (>4096B) en bucles cerrados sin prefetch.
    - **`0x000B` (`ExternalAbiBoundary`)**: Advertencia contextual de dependencia de librerías/convenciones de Microsoft para permitir a la IA recrear el componente de forma autónoma.
 
-2. **Anotaciones de Contrato Directo de Silicio (`@asmlint:preserves`, `@asmlint:pure_simd`)**:
+4. **Anotaciones de Contrato Directo de Silicio (`@asmlint:preserves`, `@asmlint:pure_simd`, `@asmlint:pure_kernel`)**:
    - Emancipa el desarrollo bare-metal eliminando falsos positivos en funciones con contratos vectoriales y retornos extendidos en registros.
 
-3. **Motor de Autofix Quirúrgico (`asmlint --fix` / MCP `asmlint_fix`)**:
-   - Inserción automática de `cld` antes de instrucciones de cadena (`0x0032`).
-   - Inserción automática de `align 32` antes de cabeceras de bucle (`0x004A`).
-   - Inserción automática de `vzeroupper` antes de `ret` en rutinas con estado AVX sucio (`0x0047`).
+5. **Motor de Autofix Quirúrgico (`asmlint --fix` / MCP `asmlint_fix`)**:
+   - **Filosofía Anti-Dogma y Autonomía de Silicio**: El modo `--fix` está estrictamente delimitado a correcciones físicas de microarquitectura de silicio deterministas. **NUNCA modifica la ABI ni dependencias de terceros creadas por humanos**, ya que alterar contratos o estructuras externas a ciegas invalida la precisión arquitectónica. En su lugar, emite advertencias informativas (`0x000B`, etc.) para que la IA decida conscientemente si recrea el componente desde cero o cumple la convención externa.
+   - **Reglas Físicas de Silicio Auto-Reparables (3 Reglas Exclusivas)**:
+     1. Inserción de `cld` antes de operaciones de cadena para garantizar la dirección de incremento (`0x0032`).
+     2. Inserción de `align 32` antes de cabeceras de bucle para optimización de caché de instrucciones (`0x004A`).
+     3. Inserción de `vzeroupper` antes de `ret` en rutinas con estado AVX sucio para evitar penalizaciones de transición SSE-AVX (`0x0047`).
+   - **Bloqueo de Seguridad sobre Binarios PE**: El motor bloquea en seco cualquier intento de ejecutar `--fix` sobre binarios compilados (`.exe` / `.dll`), protegiendo la integridad del archivo ejecutable.
 
-4. **Rastreador de Marco de Pila y Ciclo de Vida de Variables**:
-   - Detección de lecturas no inicializadas en pila (`UninitializedStackRead`).
-   - Prevención de desbordamientos del marco (`StackFrameOutOfBounds`) y punteros colgantes (`DanglingStackPointerReturn`).
-
-5. **Optimizador Peephole & Snippets Canónicos**:
+6. **Optimizador Peephole & Snippets Canónicos**:
    - Sustitución de multiplicaciones por shifts, comparaciones por `test` y ruptura de dependencias RAT con `vxorps`.
    - Biblioteca de plantillas pre-certificadas libres de defectos.
 
-6. **Interoperabilidad Zero-Copy SHM con MEMORIAx v3.0**:
+7. **Interoperabilidad Zero-Copy SHM con MEMORIAx v3.0**:
    - Diagnósticos depositados en `Local\MEMORIAx_SHM` a velocidad física de bus.
 
 ---
@@ -71,7 +75,7 @@ Sistema de auto-mejora continua mediante un agente externo atacante con mentalid
 
 ## ⚡ Diccionario LIN v4.0 (Para Agentes IA)
 
-Para agentes autónomos que consumen la salida --lin, consultar [LIN_DICTIONARY.md](LIN_DICTIONARY.md) para el parseo formal de operadores (⚡, ◉, ⊗), códigos de severidad (LINT:E, LINT:P, LINT:S) y la interpretación matemática de notas de silicio en binarios compilados.
+Para agentes autónomos que consumen la salida `--lin`, consultar [LIN_DICTIONARY.md](LIN_DICTIONARY.md) para el parseo formal de operadores (⚡, ◉, ⊗), códigos de severidad (LINT:E, LINT:P, LINT:S) y la interpretación matemática de notas de silicio en binarios compilados.
 
 ---
 
@@ -87,7 +91,7 @@ asmlint <programa.exe | libreria.dll>
 # Modo LIN (Ultracompacto para Agentes IA)
 asmlint <archivo.asm | binario.exe> --lin
 
-# Autofix Quirúrgico
+# Autofix Quirúrgico de Silicio (Solo aplica a fuentes .asm; bloqueado en binarios PE)
 asmlint <archivo.asm> --fix
 
 # Sincronización con MEMORIAx SHM
@@ -106,4 +110,3 @@ asmlint --adversarial [--rounds N]
 # Lanzador Directo de Windows (1 Clic fuera de Antigravity)
 .\ejecutar_adversarial.bat
 ```
-

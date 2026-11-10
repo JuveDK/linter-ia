@@ -109,10 +109,10 @@ impl LintRule for OperandsAndPointersGroupRule {
                         dynamic_rsp_aligned = false;
                     }
                     let n = name.to_ascii_lowercase();
-                    if n.contains("loop") || n.starts_with('.') {
+                    if (n.contains("loop") || n.contains("repeat") || n.contains("iter") || n.contains("spin")) && !n.contains("end") && !n.contains("exit") {
                         in_loop = true;
                         seen_prefetch_recently = 0;
-                    } else {
+                    } else if !n.starts_with('.') {
                         in_loop = false;
                         seen_prefetch_recently = 0;
                     }
@@ -301,7 +301,8 @@ impl LintRule for OperandsAndPointersGroupRule {
                             };
 
                             // 0x0036: NullPointerDereference [0] o dirección fija no canónica en modo usuario
-                            if inside_brackets == "0" || inside_brackets == "0x0" || inside_brackets == "0h" {
+                            let is_segment_prefixed = m_lower.contains("gs:") || m_lower.contains("fs:");
+                            if !is_segment_prefixed && (inside_brackets == "0" || inside_brackets == "0x0" || inside_brackets == "0h") {
                                 issues.push(LintIssue::new(
                                     file_id,
                                     inst.line,
@@ -309,22 +310,23 @@ impl LintRule for OperandsAndPointersGroupRule {
                                     ERR_NULL_POINTER_DEREFERENCE,
                                     1, // Error
                                 ));
-                            } else if let Ok(val) = u64::from_str_radix(inside_brackets.trim_start_matches("0x").trim_end_matches(['h', 'H']), 16) {
-                                // En Windows x64 user-mode, direcciones > 0x7FFFFFFF0000 o punteros canónicos fijos fuera de rango son inválidos
-                                if !(0x10000..=0x00007FFFFFFF0000).contains(&val) {
-                                    issues.push(LintIssue::new(
-                                        file_id,
-                                        inst.line,
-                                        inst.offset,
-                                        ERR_NULL_POINTER_DEREFERENCE,
-                                        1, // Error
-                                    ));
+                            } else if !is_segment_prefixed
+                                && let Ok(val) = u64::from_str_radix(inside_brackets.trim_start_matches("0x").trim_end_matches(['h', 'H']), 16) {
+                                    // En Windows x64 user-mode, direcciones > 0x7FFFFFFF0000 o punteros canónicos fijos fuera de rango son inválidos
+                                    if !(0x10000..=0x00007FFFFFFF0000).contains(&val) {
+                                        issues.push(LintIssue::new(
+                                            file_id,
+                                            inst.line,
+                                            inst.offset,
+                                            ERR_NULL_POINTER_DEREFERENCE,
+                                            1, // Error
+                                        ));
+                                    }
                                 }
-                            }
 
                             // 0x003C: ZeroedPointerDereference [rcx] o [gs:rcx+...] donde rcx fue puesto a 0
-                            // LEA nunca dereferencia memoria. En [base + index * scale], solo es nulo si TODOS los registros son cero.
-                            if mn != "lea" && !zeroed_regs.is_empty() {
+                            // LEA y NOP nunca dereferencian memoria física. En [base + index * scale], solo es nulo si TODOS los registros son cero.
+                            if mn != "lea" && mn != "nop" && !mn.starts_with("prefetch") && !zeroed_regs.is_empty() {
                                 let mut regs_in_mem = Vec::new();
                                 for token in inside_brackets.split(&['+', '-', '*', ' ', ':', '\t'][..]) {
                                     let t = token.trim();
@@ -427,7 +429,8 @@ impl LintRule for OperandsAndPointersGroupRule {
                                 }
                             }
 
-                            // 0x003A: ExcessiveDisplacement (> 32-bit displacement)
+                            // 0x003A: ExcessiveDisplacement (> 32-bit displacement cuando indexa con registros)
+                            let has_reg_in_mem = m_lower.split(&['+', '-', ' ', '*', '[', ']'][..]).any(|tok| !canonical_reg_name(tok.trim()).is_empty());
                             for token in m_lower.split(&['+', '-', ' ', '*', '[', ']'][..]) {
                                 let t = token.trim();
                                 if t.is_empty() { continue; }
@@ -439,6 +442,7 @@ impl LintRule for OperandsAndPointersGroupRule {
                                     t.parse::<i64>().ok()
                                 };
                                 if let Some(val) = parsed
+                                    && has_reg_in_mem
                                     && (!(-0x80000000..=0x7FFFFFFF).contains(&val)) {
                                         issues.push(LintIssue::new(
                                             file_id,
@@ -604,9 +608,18 @@ impl LintRule for OperandsAndPointersGroupRule {
                                 zeroed_regs.remove(can);
                             }
                         }
+                    } else if mn == "ret" || mn == "jmp" || mn == "ud2" {
+                        // Corte de flujo incondicional: no propagar registros en cero a la siguiente rama
+                        zeroed_regs.clear();
+                        zeroed_stack_slots.clear();
+                    } else if mn == "call" {
+                        // Invalida registros volátiles de la ABI Win64 (retorno en rax, clobber en rcx/rdx/r8-r11)
+                        for vol in &["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"] {
+                            zeroed_regs.remove(*vol);
+                        }
                     } else if let Some(Operand::Reg(r)) = inst.operands.first() {
                         let can = canonical_reg_name(r);
-                        if !can.is_empty() && matches!(mn.as_str(), "add" | "sub" | "inc" | "dec" | "lea" | "pop" | "imul" | "mul" | "and" | "or") {
+                        if !can.is_empty() {
                             zeroed_regs.remove(can);
                         }
                     }

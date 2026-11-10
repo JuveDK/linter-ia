@@ -200,6 +200,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
             )
         };
         if h_connect.is_null() {
+            // SAFETY: Cierre de handle de sesión WinHTTP
             unsafe { WinHttpCloseHandle(h_session) };
             return Err("WinHttpConnect falló al conectar a host HTTPS".to_string());
         }
@@ -218,6 +219,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
             )
         };
         if h_request.is_null() {
+            // SAFETY: Cierre seguro de handles de conexión y sesión WinHTTP
             unsafe {
                 WinHttpCloseHandle(h_connect);
                 WinHttpCloseHandle(h_session);
@@ -245,6 +247,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
         };
 
         if send_res == 0 {
+            // SAFETY: Cierre de handles ante fallo en WinHttpSendRequest
             unsafe {
                 WinHttpCloseHandle(h_request);
                 WinHttpCloseHandle(h_connect);
@@ -255,6 +258,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
 
         let recv_res = unsafe { WinHttpReceiveResponse(h_request, std::ptr::null_mut()) };
         if recv_res == 0 {
+            // SAFETY: Cierre de handles ante fallo en WinHttpReceiveResponse
             unsafe {
                 WinHttpCloseHandle(h_request);
                 WinHttpCloseHandle(h_connect);
@@ -288,6 +292,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
             }
         }
 
+        // SAFETY: Cierre formal de handles WinHTTP al concluir la recepción
         unsafe {
             WinHttpCloseHandle(h_request);
             WinHttpCloseHandle(h_connect);
@@ -317,7 +322,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
     }
 
     fn extract_asm_code_batch(raw: &str) -> Vec<String> {
-        let mut results = Vec::new();
+        let mut results_slices = Vec::new();
         let mut cursor = 0;
 
         while cursor < raw.len() {
@@ -329,15 +334,15 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
                 let code_start = cursor + start_idx + prefix_len;
                 let after_code = &raw[code_start..];
                 if let Some(end_idx) = after_code.find("```") {
-                    let code = after_code[..end_idx].trim().to_string();
+                    let code = after_code[..end_idx].trim();
                     if !code.is_empty() {
-                        results.push(code);
+                        results_slices.push(code);
                     }
                     cursor = code_start + end_idx + 3;
                 } else {
-                    let code = after_code.trim().to_string();
+                    let code = after_code.trim();
                     if !code.is_empty() {
-                        results.push(code);
+                        results_slices.push(code);
                     }
                     break;
                 }
@@ -346,7 +351,7 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
             }
         }
 
-        results
+        results_slices.into_iter().map(String::from).collect()
     }
 
     #[allow(dead_code)]

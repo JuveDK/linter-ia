@@ -3,6 +3,7 @@ pub fn find_newline(slice: &[u8]) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && slice.len() >= 32 {
+            // SAFETY: Invariantes validados por is_x86_feature_detected! y slice.len() >= 32
             unsafe {
                 return find_newline_avx2(slice);
             }
@@ -22,6 +23,7 @@ unsafe fn find_newline_avx2(slice: &[u8]) -> Option<usize> {
     let mut offset = 0;
 
     while offset + 32 <= slice.len() {
+        // SAFETY: Carga y comparación SIMD AVX2 dentro de los límites de slice (offset + 32 <= slice.len())
         unsafe {
             let chunk = _mm256_loadu_si256(slice.as_ptr().add(offset) as *const __m256i);
             let cmp_lf = _mm256_cmpeq_epi8(chunk, target_lf);

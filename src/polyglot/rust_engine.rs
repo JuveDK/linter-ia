@@ -33,24 +33,44 @@ impl RustLinter {
     /// Rastrea patrones de silicio en Rust
     fn audit_silicon_patterns(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
         let lines: Vec<&str> = content.lines().collect();
-        let mut in_loop = false;
-        let mut loop_depth = 0;
+        let mut loop_stack: Vec<usize> = Vec::new();
+        let mut current_brace_depth: usize = 0;
+        let mut pending_loop = false;
 
         for (idx, line) in lines.iter().enumerate() {
             let line_num = (idx + 1) as u32;
             let trimmed = line.trim();
 
-            // Detectar bucles para penalizar clones y heap allocations
-            if trimmed.starts_with("for ") || trimmed.starts_with("while ") || trimmed.starts_with("loop ") {
-                in_loop = true;
-                loop_depth += 1;
+            let starts_loop = trimmed.starts_with("for ")
+                || trimmed.starts_with("while ")
+                || trimmed.starts_with("loop ")
+                || trimmed.starts_with("loop{");
+
+            if starts_loop {
+                pending_loop = true;
             }
-            if trimmed.contains('}') && loop_depth > 0 {
-                loop_depth -= 1;
-                if loop_depth == 0 {
-                    in_loop = false;
+
+            let (opens, closes) = Self::count_braces(line);
+
+            // Reducir profundidad de llaves cerradas
+            for _ in 0..closes {
+                if let Some(&depth) = loop_stack.last()
+                    && current_brace_depth <= depth {
+                        loop_stack.pop();
+                    }
+                current_brace_depth = current_brace_depth.saturating_sub(1);
+            }
+
+            // Incrementar profundidad de llaves abiertas y registrar bucle
+            for _ in 0..opens {
+                current_brace_depth += 1;
+                if pending_loop {
+                    loop_stack.push(current_brace_depth);
+                    pending_loop = false;
                 }
             }
+
+            let in_loop = !loop_stack.is_empty();
 
             // Regla: .clone() innecesario dentro de bucle caliente
             if in_loop && trimmed.contains(".clone()") && !trimmed.starts_with("//") {
@@ -199,21 +219,32 @@ impl RustLinter {
                                 };
 
                                 let (mut line_num, mut col_num) = (1, 1);
+                                let mut belongs_to_current_file = true;
+
                                 if let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
                                     && let Some(primary) = spans.iter().find(|s| s.get("is_primary").and_then(|p| p.as_bool()) == Some(true)) {
+                                        if let Some(span_file) = primary.get("file_name").and_then(|f| f.as_str()) {
+                                            let s_norm = span_file.replace('\\', "/");
+                                            let p_norm = path.to_string_lossy().replace('\\', "/");
+                                            if !p_norm.ends_with(&s_norm) {
+                                                belongs_to_current_file = false;
+                                            }
+                                        }
                                         line_num = primary.get("line_start").and_then(|l| l.as_u64()).unwrap_or(1) as u32;
                                         col_num = primary.get("column_start").and_then(|c| c.as_u64()).unwrap_or(1) as u32;
                                     }
 
-                                diags.push(UnifiedDiagnostic::new(
-                                    "rust",
-                                    code,
-                                    path,
-                                    line_num,
-                                    col_num,
-                                    rendered.lines().next().unwrap_or(rendered),
-                                    sev
-                                ));
+                                if belongs_to_current_file {
+                                    diags.push(UnifiedDiagnostic::new(
+                                        "rust",
+                                        code,
+                                        path,
+                                        line_num,
+                                        col_num,
+                                        rendered.lines().next().unwrap_or(rendered),
+                                        sev
+                                    ));
+                                }
                             }
                 }
             }
@@ -232,5 +263,32 @@ impl RustLinter {
             }
         }
         None
+    }
+
+    /// Cuenta llaves de apertura y cierre ignorando literales de cadena y comentarios
+    pub(crate) fn count_braces(line: &str) -> (usize, usize) {
+        if line.trim().starts_with("//") {
+            return (0, 0);
+        }
+        let mut in_str = false;
+        let mut open = 0;
+        let mut close = 0;
+        let mut prev = ' ';
+        for c in line.chars() {
+            if c == '"' && prev != '\\' {
+                in_str = !in_str;
+            } else if !in_str {
+                if c == '/' && prev == '/' {
+                    break;
+                }
+                if c == '{' {
+                    open += 1;
+                } else if c == '}' {
+                    close += 1;
+                }
+            }
+            prev = c;
+        }
+        (open, close)
     }
 }

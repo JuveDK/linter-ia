@@ -71,6 +71,9 @@ impl LintRule for Win64AbiGroupRule {
         let mut symbol_preserves: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
         let mut symbol_pure_simd: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut rsp_restored_via_rbp = false;
+        let mut prologue_done = false;
+        let mut prologue_stack_alloc: i64 = 0;
+        let mut prologue_saved_regs: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for line in lines {
             match line {
@@ -91,7 +94,7 @@ impl LintRule for Win64AbiGroupRule {
                 }
                 ParsedLine::Comment { text: c_text, .. } => {
                     let c_low = c_text.to_ascii_lowercase();
-                    if c_low.contains("@asmlint:pure_simd") {
+                    if c_low.contains("@asmlint:pure_simd") || c_low.contains("@asmlint:pure_kernel") {
                         pending_pure_simd = true;
                     }
                     if let Some(pos) = c_low.find("@asmlint:preserves") {
@@ -109,20 +112,9 @@ impl LintRule for Win64AbiGroupRule {
                 }
                 ParsedLine::Label { name, line: l, offset: o } => {
                     let is_local_label = name.starts_with('.');
-                    if is_local_label {
-                        // En bifurcaciones locales:
-                        // Solo resetear el estado de la pila si el bloque local anterior terminó en ret y la pila
-                        // ya había sido completamente balanceada a 0.
-                        if function_has_ret && current_stack_alloc == 0 {
-                            consecutive_shadow_allocs = 0;
-                            pushed_regs.clear();
-                            popped_regs.clear();
-                            clobbered_arg_regs.clear();
-                            function_has_ret = false;
-                        }
-                    } else if in_text_section {
+                    if !is_local_label && in_text_section {
                         // Si ya estábamos en función en .text y no terminó en ret o jmp
-                        if in_function && !function_has_ret {
+                        if in_function && !function_has_ret && !current_func_pure_simd {
                             issues.push(LintIssue::new(
                                 file_id,
                                 last_inst_line,
@@ -134,6 +126,9 @@ impl LintRule for Win64AbiGroupRule {
                         in_function = true;
                         function_has_ret = false;
                         current_stack_alloc = 0;
+                        prologue_done = false;
+                        prologue_stack_alloc = 0;
+                        prologue_saved_regs.clear();
                         consecutive_shadow_allocs = 0;
                         pushed_regs.clear();
                         popped_regs.clear();
@@ -153,9 +148,44 @@ impl LintRule for Win64AbiGroupRule {
                     last_inst_offset = *o;
                 }
                 ParsedLine::Instruction(inst) => {
-                    last_inst_line = inst.line;
-                    last_inst_offset = inst.offset;
                     let mn = inst.mnemonic.to_ascii_lowercase();
+                    let is_pad = mn == "nop" || mn == "int3" || mn == "int";
+
+                    if !is_pad {
+                        last_inst_line = inst.line;
+                        last_inst_offset = inst.offset;
+                    }
+
+                    if function_has_ret && !is_pad && mn != "ret" && mn != "jmp" && mn != "ud2" {
+                        // Código real tras un ret previo dentro de la misma función:
+                        // Restaurar marco de pila del prólogo para la nueva rama
+                        current_stack_alloc = prologue_stack_alloc;
+                        pushed_regs = prologue_saved_regs.clone();
+                        popped_regs.clear();
+                        consecutive_shadow_allocs = 0;
+                        clobbered_arg_regs.clear();
+                        function_has_ret = false;
+                    }
+
+                    if !prologue_done && !is_pad {
+                        let is_prologue_inst = match mn.as_str() {
+                            "push" => true,
+                            "sub" => inst.operands.first().is_some_and(|op| match op {
+                                Operand::Reg(r) => r.eq_ignore_ascii_case("rsp"),
+                                _ => false,
+                            }),
+                            "mov" if inst.operands.len() >= 2 => {
+                                let is_rbp_rsp = matches!((&inst.operands[0], &inst.operands[1]), (Operand::Reg(d), Operand::Reg(s)) if d.eq_ignore_ascii_case("rbp") && s.eq_ignore_ascii_case("rsp"));
+                                let is_nv_save = matches!((&inst.operands[0], &inst.operands[1]), (Operand::Mem(_), Operand::Reg(s)) if NON_VOLATILE_REGS.contains(&canonical_reg_name(s)));
+                                is_rbp_rsp || is_nv_save
+                            }
+                            _ => false,
+                        };
+                        if !is_prologue_inst {
+                            prologue_done = true;
+                            prologue_stack_alloc = current_stack_alloc;
+                        }
+                    }
 
                     match mn.as_str() {
                         "sub" => {
@@ -236,6 +266,9 @@ impl LintRule for Win64AbiGroupRule {
                                 let can_r = canonical_reg_name(r);
                                 if NON_VOLATILE_REGS.contains(&can_r) {
                                     pushed_regs.insert(can_r.to_string());
+                                    if !prologue_done {
+                                        prologue_saved_regs.insert(can_r.to_string());
+                                    }
                                 }
                             }
                         }
@@ -256,6 +289,7 @@ impl LintRule for Win64AbiGroupRule {
                             let mut is_pure_simd_target = false;
                             let mut is_standard_external_api = false;
                             let mut is_indirect_call = false;
+                            let mut is_terminating_api = false;
 
                             if let Some(first_op) = inst.operands.first() {
                                 match first_op {
@@ -273,8 +307,16 @@ impl LintRule for Win64AbiGroupRule {
                                         let mut t_low = target.to_ascii_lowercase();
                                         if t_low.starts_with("__imp_") {
                                             t_low = t_low["__imp_".len()..].to_string();
+                                        } else if t_low.starts_with("ext_api_") {
+                                            t_low = t_low["ext_api_".len()..].to_string();
                                         } else if t_low.starts_with('_') && !t_low.starts_with("__") {
                                             t_low = t_low[1..].to_string();
+                                        }
+
+                                        if t_low.contains("exitprocess") || t_low.contains("terminateprocess") {
+                                            function_has_ret = true;
+                                            pushed_regs.clear();
+                                            is_terminating_api = true;
                                         }
                                         if let Some(p) = symbol_preserves.get(&t_low) {
                                             target_preserves_opt = Some(p.clone());
@@ -304,24 +346,28 @@ impl LintRule for Win64AbiGroupRule {
                             let is_external_abi = is_standard_external_api || is_indirect_call;
                             let abi_severity = if is_external_abi { 1 } else { 2 };
 
-                            if current_stack_alloc < 32 {
-                                issues.push(LintIssue::new(
-                                    file_id,
-                                    inst.line,
-                                    inst.offset,
-                                    ERR_MISSING_SHADOW_SPACE,
-                                    abi_severity,
-                                ));
-                            }
+                            if !is_terminating_api {
+                                if current_stack_alloc < 32 {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_MISSING_SHADOW_SPACE,
+                                        abi_severity,
+                                    ));
+                                }
 
-                            if (current_stack_alloc + 8) % 16 != 0 {
-                                issues.push(LintIssue::new(
-                                    file_id,
-                                    inst.line,
-                                    inst.offset,
-                                    ERR_STACK_MISALIGNED,
-                                    abi_severity,
-                                ));
+                                if (current_stack_alloc + 8) % 16 != 0 {
+                                    issues.push(LintIssue::new(
+                                        file_id,
+                                        inst.line,
+                                        inst.offset,
+                                        ERR_STACK_MISALIGNED,
+                                        abi_severity,
+                                    ));
+                                }
+                            } else {
+                                current_stack_alloc = 0;
                             }
 
                             // Argument registers pasan a ser inválidos (clobbered) tras call a funciones externas o convencionales
@@ -345,6 +391,7 @@ impl LintRule for Win64AbiGroupRule {
                         }
                         "leave" => {
                             rsp_restored_via_rbp = true;
+                            current_stack_alloc = 0;
                         }
                         "ret" => {
                             function_has_ret = true;
@@ -386,6 +433,15 @@ impl LintRule for Win64AbiGroupRule {
                             }
                         }
                         "jmp" => {
+                            let is_local_jump = inst.operands.first().is_some_and(|op| match op {
+                                Operand::LabelRef(l) => l.starts_with('.'),
+                                _ => false,
+                            });
+                            if !is_local_jump {
+                                function_has_ret = true;
+                            }
+                        }
+                        "ud2" | "int3" | "int" => {
                             function_has_ret = true;
                         }
                         _ => {
@@ -393,6 +449,13 @@ impl LintRule for Win64AbiGroupRule {
                                 && let (Operand::Reg(dst), Operand::Reg(src)) = (&inst.operands[0], &inst.operands[1])
                                     && dst.eq_ignore_ascii_case("rsp") && src.eq_ignore_ascii_case("rbp") {
                                         rsp_restored_via_rbp = true;
+                                        current_stack_alloc = 0;
+                                    }
+                            if mn == "lea" && inst.operands.len() >= 2
+                                && let (Operand::Reg(dst), Operand::Mem(_)) = (&inst.operands[0], &inst.operands[1])
+                                    && dst.eq_ignore_ascii_case("rsp") {
+                                        rsp_restored_via_rbp = true;
+                                        current_stack_alloc = 0;
                                     }
 
                             // Monitoreo de 0x0003: NonVolatileClobber (usando canonical_reg_name para atrapar ebx, bl, edi, r12d, etc.)
@@ -421,6 +484,9 @@ impl LintRule for Win64AbiGroupRule {
                                     let can_src = canonical_reg_name(src);
                                     if NON_VOLATILE_REGS.contains(&can_src) {
                                         pushed_regs.insert(can_src.to_string());
+                                        if !prologue_done {
+                                            prologue_saved_regs.insert(can_src.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -433,7 +499,7 @@ impl LintRule for Win64AbiGroupRule {
                                 _ => false,
                             };
                             let is_rmw = !is_zeroing_xor && matches!(mn.as_str(), "add" | "sub" | "inc" | "dec" | "xor" | "and" | "or" | "shl" | "shr" | "sar");
-                            if is_rmw
+                            if !current_func_pure_simd && is_rmw
                                 && let Some(Operand::Reg(dst)) = inst.operands.first() {
                                     let can_dst = canonical_reg_name(dst);
                                     if clobbered_arg_regs.contains(can_dst) {
@@ -449,7 +515,7 @@ impl LintRule for Win64AbiGroupRule {
                                 }
 
                             // Verificar si alguno de los operandos fuente lee el registro clobbered (excepto en zeroing xor)
-                            if !is_zeroing_xor && inst.operands.len() >= 2 {
+                            if !current_func_pure_simd && !is_zeroing_xor && inst.operands.len() >= 2 {
                                 for src_op in &inst.operands[1..] {
                                     if let Operand::Reg(r) = src_op {
                                         let can_r = canonical_reg_name(r);

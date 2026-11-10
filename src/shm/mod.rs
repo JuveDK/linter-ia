@@ -35,6 +35,7 @@ unsafe impl Sync for MemoriaxShm {}
 
 impl MemoriaxShm {
     pub fn open() -> Result<Self, String> {
+        // SAFETY: Apertura y mapeo de memoria compartida Win32 OpenFileMappingA / MapViewOfFile
         unsafe {
             let handle = OpenFileMappingA(
                 FILE_MAP_READ | FILE_MAP_WRITE,
@@ -75,6 +76,7 @@ impl MemoriaxShm {
     }
 
     pub fn header(&self) -> &ShmHeader {
+        // SAFETY: Lectura del encabezado ShmHeader desde puntero mapeado válido y verificado
         unsafe { &*(self.ptr as *const ShmHeader) }
     }
 
@@ -89,6 +91,7 @@ impl MemoriaxShm {
 
 impl Drop for MemoriaxShm {
     fn drop(&mut self) {
+        // SAFETY: Desmapeo y cierre de handles Win32 en Drop
         unsafe {
             if !self.ptr.is_null() {
                 let view = windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr };
