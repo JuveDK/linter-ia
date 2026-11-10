@@ -41,7 +41,9 @@ impl LintRule for ConcurrencyGroupRule {
                         stack_pointer_regs.insert("rsp".to_string());
                         stack_pointer_regs.insert("rbp".to_string());
                     }
-                    if n.contains("spin") || n.contains("wait") || n.contains("lock") || n.contains("retry") {
+                    let is_spin_name = n.split(&['_', '.', '-']).any(|tok| matches!(tok, "spin" | "spinlock" | "wait" | "retry" | "spinloop"))
+                        || n == "lock" || n.starts_with("lock_") || n.ends_with("_lock") || n.starts_with(".lock");
+                    if is_spin_name {
                         in_spin_loop = true;
                         spin_loop_has_pause = false;
                         spin_loop_line = *l;

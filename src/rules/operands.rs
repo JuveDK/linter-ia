@@ -323,21 +323,38 @@ impl LintRule for OperandsAndPointersGroupRule {
                             }
 
                             // 0x003C: ZeroedPointerDereference [rcx] o [gs:rcx+...] donde rcx fue puesto a 0
-                            for z_reg in &zeroed_regs {
-                                let has_zero_base = inside_brackets.split(&['+', '-', '*', ' ', ':', '\t'][..])
-                                    .any(|token| {
-                                        let t = token.trim();
-                                        t == z_reg || canonical_reg_name(t) == z_reg.as_str()
-                                    });
-                                if has_zero_base {
-                                    issues.push(LintIssue::new(
-                                        file_id,
-                                        inst.line,
-                                        inst.offset,
-                                        ERR_ZEROED_POINTER_DEREFERENCE,
-                                        1, // Error crítico
-                                    ));
-                                    break;
+                            // LEA nunca dereferencia memoria. En [base + index * scale], solo es nulo si TODOS los registros son cero.
+                            if mn != "lea" && !zeroed_regs.is_empty() {
+                                let mut regs_in_mem = Vec::new();
+                                for token in inside_brackets.split(&['+', '-', '*', ' ', ':', '\t'][..]) {
+                                    let t = token.trim();
+                                    let can = canonical_reg_name(t);
+                                    if !can.is_empty() && !regs_in_mem.contains(&can) {
+                                        regs_in_mem.push(can);
+                                    }
+                                }
+
+                                if !regs_in_mem.is_empty() && regs_in_mem.iter().all(|r| zeroed_regs.contains(*r)) {
+                                    let has_symbol_base = inside_brackets.split(&['+', '-', '*', ' ', ':', '\t'][..])
+                                        .any(|token| {
+                                            let t = token.trim();
+                                            !t.is_empty()
+                                                && canonical_reg_name(t).is_empty()
+                                                && !t.chars().all(|c| c.is_ascii_digit() || c == 'x' || c == 'h' || c == 'X' || c == 'H')
+                                                && t != "rel" && t != "qword" && t != "dword" && t != "word" && t != "byte"
+                                                && t != "ptr" && t != "xmmword" && t != "ymmword" && t != "zmmword"
+                                                && t != "gs" && t != "fs" && t != "cs" && t != "ds" && t != "es" && t != "ss"
+                                        });
+
+                                    if !has_symbol_base {
+                                        issues.push(LintIssue::new(
+                                            file_id,
+                                            inst.line,
+                                            inst.offset,
+                                            ERR_ZEROED_POINTER_DEREFERENCE,
+                                            1, // Error crítico
+                                        ));
+                                    }
                                 }
                             }
 
