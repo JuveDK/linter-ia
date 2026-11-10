@@ -89,3 +89,22 @@ asm_custom_kernel:
     ; el linter no emitirá falsos positivos de Win64 estándar
     ret
 ```
+
+---
+
+## 5. Hoja de Ruta y Mejora Arquitectónica: Desensamblador Autónomo de Silicio (Anti-Adivinación en Binarios Stripped)
+
+### El Problema de Silicio Identificado: "El desensamblador del linter tiene que adivinar"
+Al analizar binarios compilados PE64 enlazados con herramientas mínimas como **GoLink** (que omiten las tablas de desenrollado `.pdata`/`.xdata` de Win64) o ejecutables stripped:
+1. **Falsa acumulación de marcos de pila (`0x0005`)**: Si una subrutina hoja omite un prólogo estándar `push rbp / sub rsp`, el linter une el flujo con la función adyacente y acumula desplazamientos de pila erróneos al encontrar `ret`.
+2. **Falsos positivos de clobber no-volátil (`0x0003`) y argumentos (`0x0009`)**: Las subrutinas privadas internas reutilizan registros volátiles o registros no-volátiles ya resguardados por la función invocadora, pero al desensamblar sin mapa de símbolos se auditan bajo el supuesto de que son funciones públicas exportadas de la ABI Win64.
+
+### Especificación de Mejora: Motor de Grafo de Flujo (CFG + CALL-Graph)
+Para eliminar por completo la heurística y garantizar precisión matemática en binarios sin `.pdata`:
+1. **Reconstructor de Grafo de Llamadas (Fase 1 - Pre-escaneo)**:
+   - Indexar todos los destinos numéricos de instrucciones `CALL` y el `EntryPoint` del PE como raíces de funciones genuinas.
+2. **Clasificador de Ámbito (Público vs Subrutina Privada)**:
+   - Las funciones raíz (`EntryPoint`, exports) exigen estricto cumplimiento de Win64 ABI (`RSP % 16 == 0`, shadow space de 32 bytes).
+   - Las subrutinas identificadas como privadas heredan automáticamente el contrato `@asmlint:pure_kernel` (cero advertencias por manipulación interna de argumentos o registros volátiles).
+3. **Delimitación Estricta por Bloques Básicos (CFG Terminator)**:
+   - El fin de una subrutina queda matemáticamente sellado por instrucciones terminales incondicionales (`ret`, `jmp` exterior, `ud2`), aislando su estado de pila del siguiente bloque.

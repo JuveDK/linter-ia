@@ -195,8 +195,43 @@ impl PeDisasmLinter {
         out.push_str("default rel\nsection .text\n");
 
         let mut instr = Instruction::default();
+        let sec_end_va = base_va + bytes.len() as u64;
+
+        // Fase 1: Descubrimiento de funciones por Grafo de Llamadas (CALL-Graph) y prólogos
+        let mut fn_entry_points: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        fn_entry_points.insert(base_rva);
+
+        let mut pass1_decoder = Decoder::with_ip(64, bytes, base_va, DecoderOptions::NONE);
+        let mut prev_was_term = false;
+
+        while pass1_decoder.can_decode() {
+            pass1_decoder.decode_out(&mut instr);
+            let instr_rva = base_rva + (instr.ip() - base_va);
+            let mn = instr.mnemonic();
+
+            if mn == iced_x86::Mnemonic::Call {
+                let target = instr.near_branch_target();
+                if target >= base_va && target < sec_end_va {
+                    let target_rva = base_rva + (target - base_va);
+                    fn_entry_points.insert(target_rva);
+                }
+            }
+
+            let is_term = mn == iced_x86::Mnemonic::Ret || mn == iced_x86::Mnemonic::Jmp;
+            let is_pad = mn == iced_x86::Mnemonic::Nop || mn == iced_x86::Mnemonic::Int3;
+
+            if prev_was_term && !is_pad {
+                fn_entry_points.insert(instr_rva);
+            }
+
+            if is_term {
+                prev_was_term = true;
+            } else if !is_pad {
+                prev_was_term = false;
+            }
+        }
+
         let mut formatted_str = String::with_capacity(64);
-        let mut in_func_block = false;
 
         while decoder.can_decode() {
             decoder.decode_out(&mut instr);
@@ -208,12 +243,10 @@ impl PeDisasmLinter {
             line_buf.push_str(formatted_str.trim());
             let mut line = line_buf;
 
-            // Detectar inicio de prólogo canónico para demarcar funciones independientes
-            if (line.starts_with("sub rsp,") || line.starts_with("push rbp") || line.starts_with("push rbx"))
-                && !in_func_block {
-                    out.push_str(&format!("sub_{:X}:\n", instr_rva));
-                    in_func_block = true;
-                }
+            // Demarcar inicio de función si fue detectada en Fase 1
+            if fn_entry_points.contains(&instr_rva) {
+                out.push_str(&format!("sub_{:X}:\n", instr_rva));
+            }
 
             // Emitir etiqueta local (.fn_X) para referencias internas
             out.push_str(&format!(".fn_{:X}:\n", instr_rva));
@@ -221,26 +254,32 @@ impl PeDisasmLinter {
             // Si es un CALL a una dirección numérica externa/absoluta (ej: call 00000001400BC408h),
             // normalizarlo para el linter como una llamada externa simbólica
             if line.starts_with("call") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
-                    line = format!("call ext_api_{}", parts[1]);
+                let target = instr.near_branch_target();
+                if target >= base_va && target < sec_end_va {
+                    let target_rva = base_rva + (target - base_va);
+                    line = format!("call sub_{:X}", target_rva);
+                } else {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
+                        line = format!("call ext_api_{}", parts[1]);
+                    }
                 }
             } else if line.starts_with('j') {
                 let target = instr.near_branch_target();
-                if target != 0 && target >= base_va {
+                if target >= base_va && target < sec_end_va {
                     let target_rva = base_rva + (target - base_va);
                     let mn = line.split_whitespace().next().unwrap_or("jmp");
-                    line = format!("{} .fn_{:X}", mn, target_rva);
+                    if mn == "jmp" && fn_entry_points.contains(&target_rva) {
+                        line = format!("jmp sub_{:X}", target_rva);
+                    } else {
+                        line = format!("{} .fn_{:X}", mn, target_rva);
+                    }
                 }
             }
 
             out.push_str("    ");
             out.push_str(&line);
             out.push('\n');
-
-            if line == "ret" {
-                in_func_block = false;
-            }
         }
 
         out
