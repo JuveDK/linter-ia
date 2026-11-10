@@ -28,11 +28,11 @@ impl PeDisasmLinter {
         let buffer = fs::read(path)
             .map_err(|e| format!("Error leyendo binario PE '{}': {}", path.display(), e))?;
 
-        self.lint_pe_bytes(&buffer)
+        self.lint_pe_bytes(&buffer).map(|(issues, _)| issues)
     }
 
     /// Audita directamente los bytes de memoria de un binario PE
-    pub fn lint_pe_bytes(&self, bytes: &[u8]) -> Result<Vec<LintIssue>, String> {
+    pub fn lint_pe_bytes(&self, bytes: &[u8]) -> Result<(Vec<LintIssue>, String), String> {
         let pe = PE::parse(bytes)
             .map_err(|e| format!("Error parseando cabeceras PE: {}", e))?;
 
@@ -42,6 +42,7 @@ impl PeDisasmLinter {
 
         let image_base = pe.image_base as u64;
         let mut total_issues = Vec::new();
+        let mut accumulated_asm = String::new();
 
         // 1. Extraer el mapa de funciones de la sección .pdata (RUNTIME_FUNCTION: 12 bytes cada una)
         // struct RuntimeFunction { begin_rva: u32, end_rva: u32, unwind_info_rva: u32 }
@@ -87,6 +88,7 @@ impl PeDisasmLinter {
                         let func_va = image_base + begin_rva;
 
                         let asm_text = self.disassemble_single_function(func_bytes, func_va, begin_rva);
+                        accumulated_asm.push_str(&asm_text);
                         let mut parser = Parser::new(asm_text.as_bytes());
                         let parsed_lines = parser.parse_all();
 
@@ -96,7 +98,7 @@ impl PeDisasmLinter {
                 }
             }
 
-            return Ok(total_issues);
+            return Ok((total_issues, accumulated_asm));
         }
 
         // Fallback: Si no tiene .pdata, recorrer las secciones ejecutables completas (.text)
@@ -122,6 +124,7 @@ impl PeDisasmLinter {
             let sec_rva = section.virtual_address as u64;
 
             let asm_text = self.disassemble_section(sec_bytes, sec_va, sec_rva);
+            accumulated_asm.push_str(&asm_text);
             let mut parser = Parser::new(asm_text.as_bytes());
             let parsed_lines = parser.parse_all();
 
@@ -129,7 +132,7 @@ impl PeDisasmLinter {
             total_issues.extend(section_issues);
         }
 
-        Ok(total_issues)
+        Ok((total_issues, accumulated_asm))
     }
 
     /// Desensambla una función aislada delimitada por la tabla .pdata
@@ -165,13 +168,11 @@ impl PeDisasmLinter {
                     line = format!("call ext_api_{}", parts[1]);
                 }
             } else if line.starts_with('j') {
-                // Normalizar saltos a destinos de código en formato .lbl_X si el operando es hex
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let target_str = parts[1].trim_start_matches("0x").trim_end_matches(['h', 'H']);
-                    if u64::from_str_radix(target_str, 16).is_ok() {
-                        line = format!("{} .lbl_{}", parts[0], target_str.to_ascii_uppercase());
-                    }
+                let target = instr.near_branch_target();
+                if target != 0 && target >= base_va {
+                    let target_rva = base_rva + (target - base_va);
+                    let mn = line.split_whitespace().next().unwrap_or("jmp");
+                    line = format!("{} .lbl_{:X}", mn, target_rva);
                 }
             }
 
@@ -223,6 +224,13 @@ impl PeDisasmLinter {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 2 && (parts[1].chars().all(|c| c.is_ascii_hexdigit() || c == 'h' || c == 'H') || parts[1].starts_with("0x")) {
                     line = format!("call ext_api_{}", parts[1]);
+                }
+            } else if line.starts_with('j') {
+                let target = instr.near_branch_target();
+                if target != 0 && target >= base_va {
+                    let target_rva = base_rva + (target - base_va);
+                    let mn = line.split_whitespace().next().unwrap_or("jmp");
+                    line = format!("{} .fn_{:X}", mn, target_rva);
                 }
             }
 

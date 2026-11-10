@@ -233,10 +233,10 @@ fn main() {
     // Detección automática: ¿Es un binario PE ejecutable (.exe / .dll) o código fuente .asm?
     let is_pe = PeDisasmLinter::is_pe_binary(&source);
 
-    let (issues, parsed_lines_opt) = if is_pe {
+    let (issues, pe_asm_opt, parsed_lines_opt) = if is_pe {
         let pe_linter = PeDisasmLinter::new();
         match pe_linter.lint_pe_bytes(&source) {
-            Ok(pe_issues) => (pe_issues, None),
+            Ok((pe_issues, pe_asm)) => (pe_issues, Some(pe_asm), None),
             Err(e) => {
                 eprintln!("Error analizando binario PE '{}': {}", file_path, e);
                 std::process::exit(1);
@@ -247,7 +247,7 @@ fn main() {
         let lines = parser.parse_all();
         let engine = RuleEngine::new_all_rules();
         let analyzed_issues = engine.analyze(1, &lines);
-        (analyzed_issues, Some(lines))
+        (analyzed_issues, None, Some(lines))
     };
 
     let duration = start.elapsed();
@@ -370,6 +370,28 @@ fn main() {
         println!("  • Errores Críticos de Pila:        {}", err_count);
         println!("  • Advertencias Microarquitectura:  {}", warn_count);
         println!("  • Notas de Silicio / Padding NOP:  {}", note_count);
+        println!("--------------------------------------------------");
+        println!("🔍 DETALLE DE REGLAS DETECTADAS EN BINARIO:");
+        let mut rule_counts: std::collections::BTreeMap<(u16, u16), usize> = std::collections::BTreeMap::new();
+        for issue in &issues {
+            *rule_counts.entry((issue.severity, issue.error_code)).or_insert(0) += 1;
+        }
+        for ((sev, code), count) in &rule_counts {
+            let sev_str = match sev { 1 => "ERROR", 2 => "WARN", _ => "NOTE" };
+            println!("  [{}] Regla 0x{:04X}: {} hallazgos", sev_str, code, count);
+        }
+        println!("--------------------------------------------------");
+        println!("📋 LISTADO DE ERRORES CRÍTICOS EN BINARIO (excluyendo saltos .lbl 0x0013):");
+        if let Some(pe_asm) = &pe_asm_opt {
+            let pe_lines: Vec<&str> = pe_asm.lines().collect();
+            for issue in &issues {
+                if issue.severity == 1 && issue.error_code != 0x0013 {
+                    let idx = issue.line_number.saturating_sub(1) as usize;
+                    let line_txt = pe_lines.get(idx).map(|s| s.trim()).unwrap_or("");
+                    println!("  -> L{} [0x{:04X}]: Regla 0x{:04X} | {}", issue.line_number, issue.byte_offset, issue.error_code, line_txt);
+                }
+            }
+        }
         println!("--------------------------------------------------");
         println!("ℹ️  ACLARACIÓN DE SILICIO: Las 'Notas' no representan bugs ni fallos en el código;");
         println!("   son instrucciones de relleno de alineación (0x90/0xCC) insertadas por el compilador.");

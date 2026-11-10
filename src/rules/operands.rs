@@ -346,7 +346,17 @@ impl LintRule for OperandsAndPointersGroupRule {
                                                 && t != "gs" && t != "fs" && t != "cs" && t != "ds" && t != "es" && t != "ss"
                                         });
 
-                                    if !has_symbol_base {
+                                    let has_valid_displacement_base = inside_brackets.split(&['+', '-', '*', ' ', ':', '\t'][..])
+                                        .any(|token| {
+                                            let t = token.trim().trim_start_matches("0x").trim_start_matches("0X").trim_end_matches(['h', 'H']);
+                                            if let Ok(val) = u64::from_str_radix(t, 16) {
+                                                (0x10000..=0x00007FFFFFFF0000).contains(&val)
+                                            } else {
+                                                false
+                                            }
+                                        });
+
+                                    if !has_symbol_base && !has_valid_displacement_base {
                                         issues.push(LintIssue::new(
                                             file_id,
                                             inst.line,
@@ -467,8 +477,12 @@ impl LintRule for OperandsAndPointersGroupRule {
 
                         // Caso 2: Reg vs Mem con size prefix explícito
                         if let (Operand::Reg(r), Operand::Mem(m)) = (&inst.operands[0], &inst.operands[1]) {
-                            let r_size = get_reg_size(r);
+                            let mut r_size = get_reg_size(r);
                             let m_size = get_mem_size_prefix(m);
+                            let is_scalar_sse = matches!(mn.as_str(), "movss" | "vmovss" | "movsd" | "vmovsd" | "cvtsi2ss" | "vcvtsi2ss" | "cvtsi2sd" | "vcvtsi2sd");
+                            if is_scalar_sse && r.starts_with('x') {
+                                r_size = if mn.contains("ss") { 32 } else { 64 };
+                            }
                             if r_size != 0 && m_size != 0 && r_size != m_size
                                 && !mn.starts_with("movzx") && !mn.starts_with("movsx") && mn != "movsxd" {
                                     issues.push(LintIssue::new(
@@ -484,7 +498,11 @@ impl LintRule for OperandsAndPointersGroupRule {
                         // Caso 3: Mem vs Reg con size prefix explícito
                         if let (Operand::Mem(m), Operand::Reg(r)) = (&inst.operands[0], &inst.operands[1]) {
                             let m_size = get_mem_size_prefix(m);
-                            let r_size = get_reg_size(r);
+                            let mut r_size = get_reg_size(r);
+                            let is_scalar_sse = matches!(mn.as_str(), "movss" | "vmovss" | "movsd" | "vmovsd");
+                            if is_scalar_sse && r.starts_with('x') {
+                                r_size = if mn.contains("ss") { 32 } else { 64 };
+                            }
                             if m_size != 0 && r_size != 0 && m_size != r_size {
                                 issues.push(LintIssue::new(
                                     file_id,
@@ -492,7 +510,7 @@ impl LintRule for OperandsAndPointersGroupRule {
                                     inst.offset,
                                     ERR_OPERAND_SIZE_MISMATCH,
                                     1,
-                                ));
+                                    ));
                             }
                         }
 
