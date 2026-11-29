@@ -74,6 +74,8 @@ impl LintRule for Win64AbiGroupRule {
         let mut prologue_done = false;
         let mut prologue_stack_alloc: i64 = 0;
         let mut prologue_saved_regs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pending_large_stack_alloc: Option<(u32, u32)> = None;
+        let mut func_called_chkstk = false;
 
         for line in lines {
             match line {
@@ -87,6 +89,16 @@ impl LintRule for Win64AbiGroupRule {
                         let sec_name = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
                         in_text_section = sec_name == ".text" || sec_name.contains("text");
                         if !in_text_section {
+                            if let Some((s_line, s_off)) = pending_large_stack_alloc.take() {
+                                issues.push(LintIssue::new(
+                                    file_id,
+                                    s_line,
+                                    s_off,
+                                    ERR_EXCESSIVE_STACK_ALLOCATION,
+                                    1,
+                                ));
+                            }
+                            func_called_chkstk = false;
                             // Salimos de .text a .data/.rdata/.bss -> cerrar función previa si no tenía ret
                             in_function = false;
                         }
@@ -123,6 +135,16 @@ impl LintRule for Win64AbiGroupRule {
                                 1,
                             ));
                         }
+                        if let Some((s_line, s_off)) = pending_large_stack_alloc.take() {
+                            issues.push(LintIssue::new(
+                                file_id,
+                                s_line,
+                                s_off,
+                                ERR_EXCESSIVE_STACK_ALLOCATION,
+                                1,
+                            ));
+                        }
+                        func_called_chkstk = false;
                         in_function = true;
                         function_has_ret = false;
                         current_stack_alloc = 0;
@@ -210,15 +232,12 @@ impl LintRule for Win64AbiGroupRule {
                                             consecutive_shadow_allocs = 0;
                                         }
 
-                                        // 0x0007 - ExcessiveStackAllocation (> 4096 sin chkstk)
-                                        if current_stack_alloc > 4096 {
-                                            issues.push(LintIssue::new(
-                                                file_id,
-                                                inst.line,
-                                                inst.offset,
-                                                ERR_EXCESSIVE_STACK_ALLOCATION,
-                                                1,
-                                            ));
+                                        // 0x0007 - ExcessiveStackAllocation (>= 4096 sin __chkstk en Windows x64)
+                                        if current_stack_alloc >= 4096
+                                            && !func_called_chkstk
+                                            && pending_large_stack_alloc.is_none()
+                                        {
+                                            pending_large_stack_alloc = Some((inst.line, inst.offset));
                                         }
                                     }
                         }
@@ -313,6 +332,10 @@ impl LintRule for Win64AbiGroupRule {
                                             t_low = t_low[1..].to_string();
                                         }
 
+                                        if t_low.contains("chkstk") {
+                                            func_called_chkstk = true;
+                                            pending_large_stack_alloc = None;
+                                        }
                                         if t_low.contains("exitprocess") || t_low.contains("terminateprocess") {
                                             function_has_ret = true;
                                             pushed_regs.clear();
@@ -571,7 +594,16 @@ impl LintRule for Win64AbiGroupRule {
         }
 
         // Si terminó el archivo y la última función no tiene ret
-        if in_function && !function_has_ret {
+        if let Some((s_line, s_off)) = pending_large_stack_alloc.take() {
+            issues.push(LintIssue::new(
+                file_id,
+                s_line,
+                s_off,
+                ERR_EXCESSIVE_STACK_ALLOCATION,
+                1,
+            ));
+        }
+        if in_function && !function_has_ret && !current_func_pure_simd {
             issues.push(LintIssue::new(
                 file_id,
                 last_inst_line,

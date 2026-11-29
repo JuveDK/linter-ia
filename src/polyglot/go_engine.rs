@@ -11,14 +11,18 @@ pub struct GoLinter;
 impl GoLinter {
     /// Audita código fuente Go (.go o proyecto Go)
     pub fn lint_source(path: &Path, content: &str) -> Vec<UnifiedDiagnostic> {
-        let mut diagnostics = Vec::new();
-
-        // 1. CAPA 1: Auditoría de Silicio estática de Go (Goroutine leaks, escape al heap, punteros en bucles)
-        Self::audit_silicon_go(path, content, &mut diagnostics);
+        let mut diagnostics = Self::lint_source_static(path, content);
 
         // 2. CAPA 2: Orquestador de golangci-lint y go vet si están instalados en el sistema
         Self::orchestrate_golangci_lint(path, &mut diagnostics);
 
+        diagnostics
+    }
+
+    /// Auditoría estática de Go sin invocar herramientas externas en subprocesos.
+    pub fn lint_source_static(path: &Path, content: &str) -> Vec<UnifiedDiagnostic> {
+        let mut diagnostics = Vec::new();
+        Self::audit_silicon_go(path, content, &mut diagnostics);
         diagnostics
     }
 

@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "asmlint": {
+      "command": "python",
+      "args": [
+        "C:\\Users\\JDK\\.gemini\\config\\plugins\\asmlint-plugin\\asmlint_mcp_server.py"
+      ],
+      "tools": {
+        "asmlint_scan": {
+          "eager": true
+        },
+        "asmlint_simplify": {
+          "eager": true
+        },
+        "asmlint_get_snippet": {
+          "eager": true
+        },
+        "asmlint_list_snippets": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

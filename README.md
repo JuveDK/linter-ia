@@ -1,112 +1,148 @@
-# asmlint (Linter Quirúrgico x86_64, Simplificador, Autofix y Asistente ASM en Silicio)
+# asmlint — Super Linter Quirúrgico Universal en Rust Puro
 
-Sistema de análisis estático, rastreo de ciclo de vida de variables locales, optimización peephole, motor de autofix y biblioteca de bloques canónicos para **x86/x64 Assembly (NASM / MASM / FASM)** implementado en **Rust nativo puro**. Diseñado para operar con latencias de microsegundos e integración Zero-Copy SHM con **MEMORIAx v3.0**.
-
----
-
-## ⚡ Características Principales y Novedades (Upgrade 4: Grafo de Silicio CFG + Motor Políglota)
-
-0. **Arquitectura Políglota Universal (Rust, Go, ASM y PE64)**:
-   - Despacho transparente por extensión y firma binaria: audita `.asm`, `.rs`, `.go` y `.exe`/`.dll` con un único ejecutable.
-   - **En Rust (`.rs`)**: Auditoría de Silicio (clones en bucles, heap allocations ocultas, bloques `unsafe` indocumentados), inspección cruzada de bloques `asm!(...)` anidados, y orquestación del 100% de reglas oficiales de Clippy en JSON con aislamiento estricto por archivo analizado (`belongs_to_current_file`).
-   - **En Go (`.go`)**: Detección de fugas de memoria y carreras por captura de goroutines en bucles, canales sin búfer y descarte ciego de errores.
-   - **Resumen Anti-Alucinación para IAs**: Reporte ejecutivo claro que desglosa errores reales frente a bytes de padding NOP/INT3 del compilador.
-
-1. **Auditoría Quirúrgica de Binarios Compilados PE (.exe / .dll) con Grafo de Llamadas (CFG + CALL-Graph)**:
-   - Detección automática por firma mágica `MZ` de binarios portables ejecutables de 64 bits (`PE64`).
-   - **Delimitación de Funciones sin NOPs (Bifásica)**: Análisis de llamadas entrantes (`CALL-Graph`) y firmas de prólogo (`push rbx/rsi/rdi`, `sub rsp, N`). Separa con precisión subrutinas contiguas unidas por optimizadores sin relleno intermedio, erradicando falsas acumulaciones de marco de pila (`0x0005` y `0x0004`).
-   - **Mapeo de la IAT (Import Address Table)**: Resolución directa de ranuras IAT (`base_iat_rva + idx * 8`) asociando llamadas indirectas a su API real (`ext_api_ExitProcess`, `ext_api_CloseHandle`, etc.) en lugar de direcciones numéricas crudas.
-   - **Resolución Exacta RIP-Relative**: Eliminación de suma doble en `next_ip`, garantizando cálculo preciso de saltos y llamadas en 64 bits.
-   - **Normalización de Saltos y Ámbitos**: Saltos intra-función etiquetados como `.fn_X` e inter-función como `sub_X.fn_Y`.
-   - **Asignación Automática `@asmlint:pure_kernel`**: Las subrutinas privadas internas son clasificadas automáticamente como kernels de silicio puros, eliminando falsas alarmas de preservación de registros ya resguardados por la función invocadora raíz.
-   - **Certificación en Producción**: Probado sobre binarios de producción (`LLM_PENTO_MOA.exe`), logrando **0 ERRORES CRÍTICOS** (`STATUS: PASS`).
-
-2. **Blindaje de Pila y Operandos contra Vectores Adversariales (100% Block Rate)**:
-   - **Desalineación encubierta de RSP (`0x001E`)**: Detección de desplazamientos impares en `lea rsp, [rsp + offset]`.
-   - **Corrupción de zona de pila en funciones hoja (`0x001B`)**: Prohibición estricta de escrituras a `[rsp + N]` o `[rbp - N]` en funciones sin marco asignado, respetando la inexistencia de Red Zone en Windows x64.
-   - **Acceso Legítimo a Argumentos del Llamador**: Exención para lecturas/escrituras en la zona de parámetros pasada por el llamador (`[rsp + 28h]`, `[rsp + 30h]`, etc.), evitando falsos positivos de desbordamiento de marco.
-   - **Evaluación de Rango Continuo en Estructuras Locales (`0x001A`)**: Verificación por intervalo (`offset >= s.offset && offset < s.offset + size`), permitiendo inicializaciones SIMD en bloque (16/32 bytes) y posterior lectura de subcampos.
-   - **Rastreo y Limpieza de Punteros Inválidos**: Limpieza de registros en transferencias `mov reg, reg`, llamadas y saltos a etiquetas.
-   - **Preservación de Marco ante Múltiples Retornos**: Retención del marco asignado (`prologue_frame_size`) a lo largo de toda la función ante retornos tempranos.
-
-3. **Catálogo de Reglas de Silicio & Contratos de Microarquitectura**:
-   - Respaldo estricto de manuales de microarquitectura (Agner Fog, Intel 64/IA-32, AMD64).
-   - **Tolerancia a Reordenamiento de Instrucciones LLVM (`0x0020 - JumpWithoutComparison`)**: Rastreo de estado activo de EFLAGS (`last_flag_setter`) tolerando instrucciones neutras (`mov`, `lea`) entre `cmp/test` y `jcc`, así como saltos encadenados (`cmp; je; jg`).
-   - **Aislamiento de Registros en Cero (`0x003C - ZeroedPointerDereference`)**: Corte estricto de propagación de estado ante `ret`, `jmp` incondicional, `ud2` y `call`.
-   - **Filtrado de NOPs de Hardware y TEB**: Exclusión de NOPs multibyte (`nop dword ptr [rax]`) y lecturas seguras de TLS/TEB (`gs:[30h]`).
-   - **Exención de APIs Terminales Win64 ABI (`0x0001` / `0x0002`)**: APIs que destruyen el proceso (`ExitProcess`, `TerminateProcess`) quedan exentas de comprobación de alineación de retorno o shadow space.
-   - **`0x004C` (`RedundantReloadAfterFallthrough`)**: Detección de registros recargados redundantemente tras bifurcaciones o fallthrough.
-   - **`0x004D` (`MacroFusionHazard`)**: Alerta de instrucciones intermedias entre `cmp/test` y `jcc` que impiden la fusión de micro-ops en decodificadores Intel/AMD.
-   - **`0x003B` (`StridedScatterOverhead`)**: Alerta de accesos de memoria con saltos de página (>4096B) en bucles cerrados sin prefetch.
-   - **`0x000B` (`ExternalAbiBoundary`)**: Advertencia contextual de dependencia de librerías/convenciones de Microsoft para permitir a la IA recrear el componente de forma autónoma.
-
-4. **Anotaciones de Contrato Directo de Silicio (`@asmlint:preserves`, `@asmlint:pure_simd`, `@asmlint:pure_kernel`)**:
-   - Emancipa el desarrollo bare-metal eliminando falsos positivos en funciones con contratos vectoriales y retornos extendidos en registros.
-
-5. **Motor de Autofix Quirúrgico (`asmlint --fix` / MCP `asmlint_fix`)**:
-   - **Filosofía Anti-Dogma y Autonomía de Silicio**: El modo `--fix` está estrictamente delimitado a correcciones físicas de microarquitectura de silicio deterministas. **NUNCA modifica la ABI ni dependencias de terceros creadas por humanos**, ya que alterar contratos o estructuras externas a ciegas invalida la precisión arquitectónica. En su lugar, emite advertencias informativas (`0x000B`, etc.) para que la IA decida conscientemente si recrea el componente desde cero o cumple la convención externa.
-   - **Reglas Físicas de Silicio Auto-Reparables (3 Reglas Exclusivas)**:
-     1. Inserción de `cld` antes de operaciones de cadena para garantizar la dirección de incremento (`0x0032`).
-     2. Inserción de `align 32` antes de cabeceras de bucle para optimización de caché de instrucciones (`0x004A`).
-     3. Inserción de `vzeroupper` antes de `ret` en rutinas con estado AVX sucio para evitar penalizaciones de transición SSE-AVX (`0x0047`).
-   - **Bloqueo de Seguridad sobre Binarios PE**: El motor bloquea en seco cualquier intento de ejecutar `--fix` sobre binarios compilados (`.exe` / `.dll`), protegiendo la integridad del archivo ejecutable.
-
-6. **Optimizador Peephole & Snippets Canónicos**:
-   - Sustitución de multiplicaciones por shifts, comparaciones por `test` y ruptura de dependencias RAT con `vxorps`.
-   - Biblioteca de plantillas pre-certificadas libres de defectos.
-
-7. **Interoperabilidad Zero-Copy SHM con MEMORIAx v3.0**:
-   - Diagnósticos depositados en `Local\MEMORIAx_SHM` a velocidad física de bus.
+Sistema de análisis estático de ultra-baja latencia implementado en **Rust nativo puro** (cero runtimes externos, integración Zero-Copy SHM con **MEMORIAx v3.0**). Audita desde silicio **x86/x64 Assembly (NASM/MASM/FASM)** y binarios **PE64 (`.exe`/`.dll`)** hasta proyectos completos en **Rust, Go, JS/TS (OXC AST), HTML5/CSS3, Python, Lean 4, SQL, Shell/PowerShell/Batch, YAML/GitHub Actions, Dockerfile, JSON/JSONL/CSV/TOML y Cloudflare Workers**.
 
 ---
 
-## ⚔️ Suite Adversarial & Agente Hacker (LIN v4.0 + OpenAI-Compatible)
+## ⚡ Arquitectura y Motores Políglotas (v3.1 Universal)
 
-Sistema de auto-mejora continua mediante un agente externo atacante con mentalidad de explotación x64 que intenta evadir reglas o causar crashes:
+1. **ASM x86/x64 y Binarios PE64 (`.asm`, `.exe`, `.dll`)**:
+   - **60+ reglas de silicio y microarquitectura**: ABI Win64, alineación `RSP % 16`, presupuesto de stack `>= 4096` sin `__chkstk` (`0x0007`), sombra de pila, lectura de ranuras no inicializadas (`0x001A`), corrupción de hoja (`0x001B`), `0x0020` con tolerancia a reordenamiento LLVM, `0x003B`, `0x003C`, `0x004C`, `0x004D` (macro-fusión) y `0x000B` (`ExternalAbiBoundary`).
+   - **Desensamblado PE64 con CFG + CALL-Graph**: delimitación bifásica de funciones sin NOPs, mapeo IAT, resolución exacta RIP-relative y clasificación automática `@asmlint:pure_kernel`.
+   - **Aislamiento en barrido de directorios**: al escanear carpetas, los binarios PE64 compilados (`.exe`/`.dll`/`.sys`) se excluyen automáticamente para evitar ruido de compilador; la auditoría PE64 directa sigue activa al pasar el archivo binario explícitamente.
+   - **Anotaciones de contrato directo**: `@asmlint:preserves`, `@asmlint:pure_simd`, `@asmlint:pure_kernel`.
+   - **Optimizador Peephole (`--simplify`) y Snippets Canónicos (`list-snippets` / `snippet`)**.
 
-- **Protocolo IA⇔IA:** Comunicación en formato denso **LIN v4.0** con tabla de reglas de silicio a romper (`0x0001`, `0x0002`, `0x0003`, `0x004D`, `0x003B`) y respuesta estricta en código (`OUT:```asm`).
-- **Arnés en Rust Puro:** Implementado con `ureq` y `serde` (cero dependencias C de OpenSSL/ring, cero sobrecarga Tokio).
-- **Consola Externa con Título Visible:** Ejecución en terminal independiente de Windows (`title ASMLINT-ADVERSARIAL // RED-TEAM HACKER ENGINE`) con telemetría en tiempo real y contador de brechas/bloqueos en vivo.
-- **Cerrojo Estricto de Confirmación y Protección de API:** Requiere aprobación manual explícita (`s/N`) directamente en la terminal antes de iniciar cualquier conexión HTTP o consumir tokens de la API. Si se cierra la ventana o se responde `N`, se aborta inmediatamente con cero peticiones enviadas.
-- **Lanzador Independiente de Escritorio (`ejecutar_adversarial.bat`):** Permite invocar la suite de pruebas fuera del entorno headless de IDEs para visualizar directamente la consola interactiva con 10 rondas auditadas por defecto.
-- **Registro Forense Silencioso:** Los vectores que logran burlar el análisis se guardan en `.asmlint_breaches.md` al lado del núcleo con el payload exacto para generar parches quirúrgicos.
+2. **Rust (`.rs`) y Go (`.go`)**:
+   - **Rust**: auditoría de silicio (clones/allocations en hot-paths, `unsafe` indocumentados), `Command::new` bajo `windows_subsystem`, `.unwrap()` en handlers HTTP/red, `thread::sleep` en `async`, slicing literal de bytes UTF-8 (`RUST_UTF8_BYTE_SLICE_PANIC`), casts truncantes `.len() as u8/u16/i8/i16` (`RUST_LOSSY_INT_CAST`), bloques `asm!(...)` anidados y JS embebido en raw strings (`r#"..."#`).
+   - **Go**: captura de variables en goroutines dentro de bucles, canales sin búfer, `defer` en bucles y descarte ciego de errores.
 
----
+3. **Web, Fullstack, Datos y Cloudflare Workers**:
+   - **JS/TS/JSX/TSX (`oxc_parser` AST)**: sintaxis, seguridad, promesas flotantes sin `await`/`.catch()` (`JS_FLOATING_PROMISE`) y análisis estructural en milisegundos.
+   - **HTML5/CSS3**: Mobile-First, XSS, Zero-404, animaciones 60fps, accesibilidad (A11y) y rendimiento.
+   - **Cruce Fullstack API + Payload**: verifica rutas `fetch()`/`axios` contra endpoints de backend e inspecciona coherencia de campos JSON (`FULLSTACK_API_PAYLOAD_MISMATCH`).
+   - **Datos y Cloudflare**: validación de `JSON`/`JSONL`/`CSV`/`TOML`, secretos/placeholders y auditoría de `wrangler.toml`/`wrangler.jsonc` + Workers.
 
-## ⚡ Diccionario LIN v4.0 (Para Agentes IA)
+4. **Integridad Anti-Trampas IA + Taint/Footguns (`ai_integrity_engine`)**:
+   - Detección de stubs/TODOs (`AI_PLACEHOLDER_STUB`), tests vacuos o `#[ignore]` sin justificación (`AI_TEST_BYPASS_OR_VACUOUS`), supresiones globales ciegas (`#![allow(warnings)]`, `@ts-nocheck`, `@ts-ignore`, `eslint-disable`, `# type: ignore`) (`AI_GLOBAL_SUPPRESSION_ABUSE`), silenciamiento de errores en I/O/locks (`AI_SILENT_ERROR_SWALLOW`), rastreo taint intra-función SQL/CMD (`AI_TAINT_FLOW_INJECTION`) y TLS/CORS inseguros (`AI_INSECURE_TLS_OR_CORS`).
 
-Para agentes autónomos que consumen la salida `--lin`, consultar [LIN_DICTIONARY.md](LIN_DICTIONARY.md) para el parseo formal de operadores (⚡, ◉, ⊗), códigos de severidad (LINT:E, LINT:P, LINT:S) y la interpretación matemática de notas de silicio en binarios compilados.
+5. **Lean 4 (`.lean`)**:
+   - Detecta `sorry`/`admit`/`sorryAx` (`LEAN_SORRY_OR_ADMIT`), `axiom`/`opaque` sin cuerpo, `unsafe`/`@[implemented_by]`/`@[extern]`/`native_decide`, `@[csimp]` (`LEAN_CSIMP_SOUNDNESS_RISK`), `@[nolint]` y metaprogramación `addDecl` (`LEAN_LINTER_BYPASS_OR_METAPROG`), `#eval`/`#print` residuales e `import` duplicados.
+
+6. **Python (`.py`)**:
+   - Indentación mixta, delimitadores, argumentos por defecto mutables (`=[]`/`={}`), `except:` desnudo, `eval`/`exec`/`pickle`/`yaml.load`/`shell=True`, criptografía débil y `tarfile.extractall()` sin `filter=` (`PY_WEAK_CRYPTO_OR_TARFILE`), captura de variable de bucle en `lambda` B023 (`PY_LOOP_VAR_CAPTURE`), `async def` sin `await` RUF029 (`PY_UNUSED_ASYNC`), f-strings SQL, bloqueos en `async` y `open()` sin `with`.
+
+7. **SQL, Shell/PowerShell/Batch, YAML/GitHub Actions y Dockerfile**:
+   - **SQL**: `DELETE`/`UPDATE` sin `WHERE`, inyecciones y malas prácticas.
+   - **Shell/PS/Batch**: `curl | bash`, `rm -rf $VAR`, `Invoke-Expression`/`iex`.
+   - **GitHub Actions (reglas tipo `zizmor`)**: `${{ github.event.* }}` en `run:`, actions sin fijar, `permissions:` faltante o excesivo (`DEVOPS_GHA_EXCESSIVE_PERMISSIONS`), `actions/checkout` sin `persist-credentials: false` (`DEVOPS_GHA_CHECKOUT_PERSIST_CREDS`) y `pull_request_target` + checkout del PR (`DEVOPS_GHA_PR_TARGET_CHECKOUT`).
+   - **YAML y Docker**: claves YAML duplicadas, `FROM :latest` y `USER root`.
+
+8. **Complejidad, Contratos Congelados, Cross-Verify y CI**:
+   - **Presupuesto de Complejidad (`complexity_engine`)**: complejidad ciclomática, profundidad de anidamiento y longitud por función.
+   - **Frozen Contract Lock**: `--freeze-contract` genera `.asmlint_contract.lock` y `--verify-contract` detecta drift de rutas, bindings o símbolos públicos (`CONTRACT_FROZEN_DRIFT`).
+   - **Doble Verificación Ortogonal (`--strict-verify`)**: invoca linters/compiladores oficiales instalados (`cargo clippy`, `go vet`, `tsc`, `oxlint`, `ruff`, `lean`, `zizmor`, `hadolint`, `shellcheck`).
+   - **Integración CI/Git**: `--changed` (solo archivos modificados en Git), `--baseline` / `--write-baseline`, `--lin`, `--json` y `--sarif` (v2.1.0).
+
+9. **Autofix Quirúrgico Seguro (`--fix` / MCP `asmlint_fix`)**:
+   - **ASM (`.asm`)**: solo 3 correcciones físicas deterministas (`cld`, `align 32`, `vzeroupper`). Nunca modifica contratos ABI ni lógica de negocio.
+   - **Web (`.html`, `.htm`, `.css` o carpetas)**: `defer` en `<head>`, `rel="noopener noreferrer"` en `target="_blank"`, `<meta name="viewport">` y `overflow-x: hidden`.
+   - **Bloqueo de Seguridad PE64**: bloquea `--fix` sobre `.exe`/`.dll`.
+
+10. **Interoperabilidad Zero-Copy SHM con MEMORIAx v3.0**:
+    - Sincronización directa de diagnósticos en `Local\MEMORIAx_SHM` mediante `--shm`.
 
 ---
 
 ## 🚀 Uso del CLI
 
 ```bash
-# Análisis Estándar de código fuente ASM
-asmlint <archivo.asm>
+# Auditar archivo individual o proyecto completo
+asmlint <archivo_o_carpeta>
 
-# Análisis Estándar de binario compilado PE (Auto-auditoría x64)
-asmlint <programa.exe | libreria.dll>
+# Salida ultracompacta LIN (para agentes IA)
+asmlint <archivo_o_carpeta> --lin
 
-# Modo LIN (Ultracompacto para Agentes IA)
-asmlint <archivo.asm | binario.exe> --lin
+# Formatos estructurados para CI / GitHub Code Scanning
+asmlint <archivo_o_carpeta> --json
+asmlint <archivo_o_carpeta> --sarif
 
-# Autofix Quirúrgico de Silicio (Solo aplica a fuentes .asm; bloqueado en binarios PE)
-asmlint <archivo.asm> --fix
+# Auditar solo archivos modificados en Git
+asmlint . --changed --lin
+
+# Baseline para deuda heredada
+asmlint . --write-baseline .asmlint_baseline.json
+asmlint . --baseline .asmlint_baseline.json --lin
+
+# Congelar y verificar contratos (rutas, bindings, símbolos públicos)
+asmlint . --freeze-contract
+asmlint . --verify-contract .asmlint_contract.lock --lin
+
+# Doble verificación ortogonal con herramientas nativas instaladas
+asmlint . --strict-verify --lin
+
+# Veredicto binario PASS/FAIL para agentes autónomos (--gate)
+asmlint . --gate --changed --strict-verify
+
+# Mutation Testing quirúrgico en Rust nativo (con restauración atómica)
+asmlint mutate . --changed --min-score 80 --max-mutants 25 --lin
+
+# Auditoría directa de binario PE64
+asmlint <programa.exe | libreria.dll> --lin
+
+# Autofix seguro (ASM o Web; bloqueado en PE64)
+asmlint <archivo.asm | archivo.html | carpeta> --fix
 
 # Sincronización con MEMORIAx SHM
-asmlint <archivo.asm> --shm
+asmlint <archivo_o_carpeta> --shm
 
-# Simplificador Peephole
+# Simplificador Peephole y Snippets Canónicos (ASM)
 asmlint <archivo.asm> --simplify
-
-# Snippets Canónicos
 asmlint list-snippets
 asmlint snippet win64_frame
 
-# Lanzar Suite Adversarial (Consola Externa Interactiva)
-asmlint --adversarial [--rounds N]
-
-# Lanzador Directo de Windows (1 Clic fuera de Antigravity)
+# Suite Adversarial Red Team (consola externa interactiva)
+asmlint --adversarial [--rounds 10]
 .\ejecutar_adversarial.bat
 ```
+
+---
+
+## 🛠️ Plugin MCP (`asmlint-plugin`)
+
+El servidor MCP (`plugin/asmlint_mcp_server.py`) expone 6 herramientas JSON-RPC 2.0:
+
+| Herramienta | Propósito |
+| :--- | :--- |
+| `asmlint_scan` | Escaneo universal (`file_path`, `asm_code`, `format`, `shm_sync`, `strict_verify`, `changed_only`, `baseline_path`, `write_baseline_path`, `freeze_contract`, `verify_contract_path`). |
+| `asmlint_gate` | Veredicto binario `PASS`/`FAIL` combinando scan + complejidad + contract lock + `--strict-verify` + `--mutate` opcional. |
+| `asmlint_mutate` | Mutation testing quirúrgico sobre archivos productivos (o `--changed`) con restauración atómica y reporte de sobrevivientes. |
+| `asmlint_fix` | Autofix seguro de silicio (ASM) y saneamiento HTML/CSS. |
+| `asmlint_simplify` | Sugerencias de optimización peephole x86/x64. |
+| `asmlint_get_snippet` | Bloques canónicos ASM x64 certificados. |
+| `asmlint_list_snippets` | Catálogo de snippets disponibles. |
+| `asmlint_suggest` | Registra mejoras propuestas en [`SUGERENCIAS.md`](SUGERENCIAS.md). |
+
+---
+
+## ⚔️ Suite Adversarial & Diccionario LIN
+
+- **Red Team Loop**: protocolo LIN v4.0 sobre `ureq` + `serde` (Rust puro) con confirmación explícita en consola externa (`s/N`) y registro forense en [`.asmlint_breaches.md`](.asmlint_breaches.md).
+- **Diccionario LIN v4.0**: ver [`LIN_DICTIONARY.md`](LIN_DICTIONARY.md) y la guía para agentes en [`ASMLINT_AI_GUIDE.md`](ASMLINT_AI_GUIDE.md).
+
+---
+
+## 🔧 Compilación, Pruebas y Sincronización del Plugin
+
+```powershell
+# Verificación estricta y tests (35 tests integrados)
+cargo clippy --all-targets -- -D warnings
+cargo test --quiet
+cargo build --release
+
+# Dogfooding sobre el propio repositorio
+.\asmlint.exe src --lin
+.\asmlint.exe plugin --lin
+```
+
+Tras compilar en `--release`, sincronizar `asmlint.exe` y `.agents/skills/asmlint/SKILL.md` hacia `C:\Users\JDK\.gemini\config\plugins\asmlint-plugin\` verificando coincidencia exacta por SHA-256.

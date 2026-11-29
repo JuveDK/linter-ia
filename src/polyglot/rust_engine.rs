@@ -2,24 +2,35 @@
 // Capa 1: Auditoría de Silicio & Análisis de `asm!` embebido
 // Capa 2: Orquestador Completo de Cargo Check & Clippy (100% capacidades oficiales en JSON)
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
-use crate::polyglot::diagnostic::{UnifiedDiagnostic, DiagnosticSeverity};
+use oxc_span::SourceType;
+use crate::polyglot::diagnostic::{DiagnosticSeverity, UnifiedDiagnostic, offset_to_line_col};
+use crate::polyglot::js_engine::JsLinter;
 use crate::parser::Parser;
 use crate::rules::RuleEngine;
+use crate::rules::preprocessor::ERR_UNDEFINED_LABEL_TARGET;
+use crate::rules::win64_abi::ERR_MISSING_FUNCTION_EPILOGUE;
 
 pub struct RustLinter;
+
+struct ExtractedAsmLine {
+    rust_line: u32,
+    text: String,
+    has_placeholder: bool,
+}
+
+struct InlineAsmBlock {
+    body_start: usize,
+    body_end: usize,
+    start_line: u32,
+}
 
 impl RustLinter {
     /// Audita código fuente Rust (.rs o proyecto Cargo)
     pub fn lint_source(path: &Path, content: &str) -> Vec<UnifiedDiagnostic> {
-        let mut diagnostics = Vec::new();
-
-        // 1. CAPA 1: Auditoría de Silicio directa (Escape, Clones en bucle, Heap Allocations, asm!)
-        Self::audit_silicon_patterns(path, content, &mut diagnostics);
-
-        // 2. Extraer y auditar asm!(...) embebido usando el motor de silicio ASM nativo
-        Self::audit_embedded_inline_asm(path, content, &mut diagnostics);
+        let mut diagnostics = Self::lint_silicon_only(path, content);
 
         // 3. CAPA 2: Orquestación del 100% de capacidades Clippy y Cargo Check si está en un crate
         if let Some(parent) = path.parent()
@@ -30,50 +41,85 @@ impl RustLinter {
         diagnostics
     }
 
-    /// Rastrea patrones de silicio en Rust
+    /// Ejecuta únicamente la Capa 1 (patrones de silicio + asm! embebido + JS embebido + Windows-Safe) sin invocar procesos externos de Cargo
+    pub fn lint_silicon_only(path: &Path, content: &str) -> Vec<UnifiedDiagnostic> {
+        let mut diagnostics = Vec::new();
+        Self::audit_silicon_patterns(path, content, &mut diagnostics);
+        Self::audit_embedded_inline_asm(path, content, &mut diagnostics);
+        Self::audit_embedded_js_literals(path, content, &mut diagnostics);
+        Self::audit_windows_subsystem_and_handlers(path, content, &mut diagnostics);
+        diagnostics
+    }
+
+    /// Rastrea patrones de silicio y concurrencia en Rust
     fn audit_silicon_patterns(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
-        let lines: Vec<&str> = content.lines().collect();
+        let orig_lines: Vec<&str> = content.lines().collect();
+        let clean_lines = Self::sanitize_rust_lines(content);
+
         let mut loop_stack: Vec<usize> = Vec::new();
         let mut current_brace_depth: usize = 0;
         let mut pending_loop = false;
+        let mut pending_test_attr = false;
+        let mut test_scope_depth: Option<usize> = None;
 
-        for (idx, line) in lines.iter().enumerate() {
+        for (idx, clean_line) in clean_lines.iter().enumerate() {
             let line_num = (idx + 1) as u32;
-            let trimmed = line.trim();
+            let trimmed = clean_line.trim();
+            let orig_trimmed = orig_lines.get(idx).map(|s| s.trim()).unwrap_or("");
 
-            let starts_loop = trimmed.starts_with("for ")
+            if trimmed.contains("#[cfg(test)]") || trimmed.contains("#[test]") {
+                pending_test_attr = true;
+            }
+
+            if trimmed.starts_with("for ")
                 || trimmed.starts_with("while ")
                 || trimmed.starts_with("loop ")
-                || trimmed.starts_with("loop{");
-
-            if starts_loop {
+                || trimmed.starts_with("loop{")
+            {
                 pending_loop = true;
             }
 
-            let (opens, closes) = Self::count_braces(line);
-
-            // Reducir profundidad de llaves cerradas
-            for _ in 0..closes {
-                if let Some(&depth) = loop_stack.last()
-                    && current_brace_depth <= depth {
-                        loop_stack.pop();
+            let mut opens_seen = 0usize;
+            for ch in clean_line.chars() {
+                match ch {
+                    '{' => {
+                        opens_seen += 1;
+                        current_brace_depth += 1;
+                        if pending_loop {
+                            loop_stack.push(current_brace_depth);
+                            pending_loop = false;
+                        }
+                        if pending_test_attr {
+                            if test_scope_depth.is_none() {
+                                test_scope_depth = Some(current_brace_depth);
+                            }
+                            pending_test_attr = false;
+                        }
                     }
-                current_brace_depth = current_brace_depth.saturating_sub(1);
-            }
-
-            // Incrementar profundidad de llaves abiertas y registrar bucle
-            for _ in 0..opens {
-                current_brace_depth += 1;
-                if pending_loop {
-                    loop_stack.push(current_brace_depth);
-                    pending_loop = false;
+                    '}' => {
+                        if let Some(&depth) = loop_stack.last()
+                            && current_brace_depth <= depth {
+                                loop_stack.pop();
+                            }
+                        if let Some(td) = test_scope_depth
+                            && current_brace_depth <= td {
+                                test_scope_depth = None;
+                            }
+                        current_brace_depth = current_brace_depth.saturating_sub(1);
+                    }
+                    _ => {}
                 }
             }
 
+            if pending_test_attr && opens_seen == 0 && trimmed.ends_with(';') {
+                pending_test_attr = false;
+            }
+
             let in_loop = !loop_stack.is_empty();
+            let in_test = test_scope_depth.is_some();
 
             // Regla: .clone() innecesario dentro de bucle caliente
-            if in_loop && trimmed.contains(".clone()") && !trimmed.starts_with("//") {
+            if in_loop && trimmed.contains(".clone()") {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_PATH_CLONE",
@@ -86,7 +132,7 @@ impl RustLinter {
             }
 
             // Regla: String::from o to_string dentro de bucle caliente
-            if in_loop && (trimmed.contains(".to_string()") || trimmed.contains("String::from(")) && !trimmed.starts_with("//") {
+            if in_loop && (trimmed.contains(".to_string()") || trimmed.contains("String::from(")) {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_PATH_HEAP_ALLOC",
@@ -98,12 +144,25 @@ impl RustLinter {
                 ).with_suggestion("Reutilice un buffer preasignado con String::clear() fuera del bucle."));
             }
 
+            // Regla (SUG-003): thread::scope o thread::spawn dentro de bucle caliente
+            if in_loop && !in_test && Self::contains_thread_spawn_in_loop(trimmed) {
+                diags.push(UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_HOT_LOOP_THREAD_SCOPE",
+                    path,
+                    line_num,
+                    1,
+                    "Creación de std::thread::scope o thread::spawn dentro de bucle: introduce overhead de kernel y sincronización por iteración.",
+                    DiagnosticSeverity::Performance
+                ).with_suggestion("Use un pool persistente lock-free basado en épocas (parallel_for) o mueva thread::scope fuera del bucle."));
+            }
+
             // Regla: Bloque unsafe sin documentación de invariantes de seguridad
-            if trimmed.starts_with("unsafe {") || trimmed.starts_with("unsafe fn") {
+            if orig_trimmed.starts_with("unsafe {") || orig_trimmed.starts_with("unsafe fn") {
                 let mut has_safety_doc = false;
                 if idx > 0 {
                     for prev_idx in (0..idx).rev().take(3) {
-                        if lines[prev_idx].contains("SAFETY:") {
+                        if orig_lines[prev_idx].contains("SAFETY:") {
                             has_safety_doc = true;
                             break;
                         }
@@ -121,72 +180,989 @@ impl RustLinter {
                     ).with_suggestion("Documente los invariantes de seguridad antes del bloque unsafe con '// SAFETY: ...'"));
                 }
             }
+            // Regla Clippy 2025/2026: Slicing directo por bytes sobre strings con literal numérico (`&s[..10]`, `&title[0..50]`)
+            if test_scope_depth.is_none()
+                && !trimmed.contains(".as_bytes()")
+                && !trimmed.contains("is_char_boundary")
+                && let Some(slice_var) = find_literal_utf8_byte_slice(trimmed)
+            {
+                diags.push(
+                    UnifiedDiagnostic::new(
+                        "rust",
+                        "RUST_UTF8_BYTE_SLICE_PANIC",
+                        path,
+                        line_num,
+                        1,
+                        format!(
+                            "Slicing por índice literal de bytes sobre `{}` puede provocar panic en caracteres UTF-8 multibyte.",
+                            slice_var
+                        ),
+                        DiagnosticSeverity::Warning,
+                    )
+                    .with_suggestion("Use `.chars().take(n).collect::<String>()` o valide `is_char_boundary(n)` / `.get(..n)`."),
+                );
+            }
+
+            // Regla Clippy 2025/2026: Truncamiento silencioso `.len() as u8/u16/i8/i16`
+            if test_scope_depth.is_none()
+                && (trimmed.contains(".len() as u8")
+                    || trimmed.contains(".len() as u16")
+                    || trimmed.contains(".len() as i8")
+                    || trimmed.contains(".len() as i16"))
+            {
+                diags.push(
+                    UnifiedDiagnostic::new(
+                        "rust",
+                        "RUST_LOSSY_INT_CAST",
+                        path,
+                        line_num,
+                        1,
+                        "Cast truncante `.len() as u8/u16/i8/i16` descarta silenciosamente bits altos en colecciones grandes.",
+                        DiagnosticSeverity::Warning,
+                    )
+                    .with_suggestion("Use `u16::try_from(v.len())` o valide el límite antes del cast."),
+                );
+            }
         }
+
+        // Regla (SUG-004): store(usize::MAX) sobre atómico consumido con fetch_add(1)
+        Self::audit_atomic_wrap_patterns(path, &clean_lines, diags);
+        // Reglas (SUG-018, SUG-019): #[inline(always)] + #[target_feature] y lifetime shadowing en impl<'a>
+        Self::audit_target_feature_and_lifetimes(path, &clean_lines, diags);
+    }
+
+    fn audit_target_feature_and_lifetimes(
+        path: &Path,
+        clean_lines: &[String],
+        diags: &mut Vec<UnifiedDiagnostic>,
+    ) {
+        let mut attr_inline_always = false;
+        let mut attr_target_feature = false;
+        let mut impl_lifetimes: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut pending_impl_lifetimes: Option<Vec<String>> = None;
+        let mut brace_depth = 0usize;
+
+        for (idx, line) in clean_lines.iter().enumerate() {
+            let line_num = (idx + 1) as u32;
+            let trimmed = line.trim();
+
+            if !trimmed.is_empty() {
+                // Acumular atributos (soportando múltiples atributos en la misma línea o líneas consecutivas)
+                if trimmed.contains("#[inline(always)]") {
+                    attr_inline_always = true;
+                }
+                if trimmed.contains("#[target_feature(") {
+                    attr_target_feature = true;
+                }
+
+                let has_fn_decl = trimmed.starts_with("fn ")
+                    || trimmed.contains(" fn ");
+
+                if has_fn_decl {
+                    // SUG-018: #[inline(always)] combinado con #[target_feature(...)]
+                    if attr_inline_always && attr_target_feature {
+                        diags.push(
+                            UnifiedDiagnostic::new(
+                                "rust",
+                                "RUST_INLINE_ALWAYS_WITH_TARGET_FEATURE",
+                                path,
+                                line_num,
+                                1,
+                                "Combinar `#[inline(always)]` con `#[target_feature(...)]` falla en toolchains modernos o genera código SIMD inválido si el caller no habilita la feature.",
+                                DiagnosticSeverity::Error,
+                            )
+                            .with_suggestion("Reemplace `#[inline(always)]` por `#[inline]`."),
+                        );
+                    }
+                    attr_inline_always = false;
+                    attr_target_feature = false;
+
+                    // SUG-019: Shadowing de lifetime (E0496) entre impl<'a> y método fn foo<'a>
+                    if !impl_lifetimes.is_empty() {
+                        let fn_lts = extract_fn_declared_lifetimes(trimmed);
+                        if !fn_lts.is_empty() {
+                            'lt_check: for lt in &fn_lts {
+                                for (_, active_lts) in &impl_lifetimes {
+                                    if active_lts.iter().any(|a| a == lt) {
+                                        diags.push(
+                                            UnifiedDiagnostic::new(
+                                                "rust",
+                                                "RUST_SHADOWED_IMPL_LIFETIME",
+                                                path,
+                                                line_num,
+                                                1,
+                                                format!(
+                                                    "El método redeclara el lifetime `{}` ya definido en el bloque `impl` contenedor (E0496), provocando errores en cascada del borrow checker.",
+                                                    lt
+                                                ),
+                                                DiagnosticSeverity::Error,
+                                            )
+                                            .with_suggestion("Renombre el lifetime del método (ej. `'b`) o elimine la redeclaración si reutiliza el del `impl`."),
+                                        );
+                                        break 'lt_check;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !trimmed.starts_with("#[") {
+                    attr_inline_always = false;
+                    attr_target_feature = false;
+                }
+
+                // Detectar cabecera `impl<'a, ...>`
+                if let Some(lts) = extract_impl_declared_lifetimes(trimmed)
+                    && !lts.is_empty()
+                {
+                    pending_impl_lifetimes = Some(lts);
+                }
+            }
+
+            let opens = line.bytes().filter(|&b| b == b'{').count();
+            let closes = line.bytes().filter(|&b| b == b'}').count();
+            let prev_depth = brace_depth;
+            brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+
+            if opens > 0
+                && let Some(lts) = pending_impl_lifetimes.take()
+            {
+                impl_lifetimes.push((prev_depth, lts));
+            } else if trimmed.ends_with(';') && opens == 0 {
+                pending_impl_lifetimes = None;
+            }
+
+            if closes > 0 {
+                while let Some((d, _)) = impl_lifetimes.last() {
+                    if brace_depth <= *d {
+                        impl_lifetimes.pop();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn contains_thread_spawn_in_loop(code: &str) -> bool {
+        for pat in ["thread::scope", "thread::spawn", "thread::Builder::"] {
+            let mut start = 0;
+            while let Some(rel) = code[start..].find(pat) {
+                let abs = start + rel;
+                let prev_ok = abs == 0 || {
+                    let b = code.as_bytes()[abs - 1];
+                    !b.is_ascii_alphanumeric() && b != b'_'
+                };
+                if prev_ok {
+                    if pat == "thread::Builder::" {
+                        return true;
+                    }
+                    let after = code[abs + pat.len()..].trim_start();
+                    if after.starts_with('(') {
+                        return true;
+                    }
+                }
+                start = abs + pat.len();
+            }
+        }
+        false
+    }
+
+    fn audit_atomic_wrap_patterns(
+        path: &Path,
+        clean_lines: &[String],
+        diags: &mut Vec<UnifiedDiagnostic>,
+    ) {
+        let joined = clean_lines.join("\n");
+        let mut line_starts = vec![0usize];
+        for (idx, b) in joined.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+
+        let fetch_adds = Self::find_method_calls(&joined, "fetch_add");
+        let mut fetch_add_full: HashSet<String> = HashSet::new();
+        let mut fetch_add_leaf: HashSet<String> = HashSet::new();
+
+        for (recv, first_arg, _) in &fetch_adds {
+            let arg_norm: String = first_arg.chars().filter(|c| !c.is_whitespace()).collect();
+            if matches!(arg_norm.as_str(), "1" | "1usize" | "1u64" | "1u32") && !recv.is_empty() {
+                fetch_add_full.insert(recv.clone());
+                if let Some(leaf) = recv.rsplit('.').next()
+                    && !leaf.is_empty() {
+                        fetch_add_leaf.insert(leaf.to_string());
+                    }
+            }
+        }
+
+        if fetch_add_full.is_empty() && fetch_add_leaf.is_empty() {
+            return;
+        }
+
+        let stores = Self::find_method_calls(&joined, "store");
+        for (recv, first_arg, pos) in stores {
+            let arg_norm: String = first_arg.chars().filter(|c| !c.is_whitespace()).collect();
+            if !matches!(arg_norm.as_str(), "usize::MAX" | "u64::MAX" | "u32::MAX") {
+                continue;
+            }
+            if recv.is_empty() {
+                continue;
+            }
+            let leaf = recv.rsplit('.').next().unwrap_or("");
+            if fetch_add_full.contains(&recv) || (!leaf.is_empty() && fetch_add_leaf.contains(leaf)) {
+                let line_num = match line_starts.binary_search(&pos) {
+                    Ok(i) => (i + 1) as u32,
+                    Err(i) => i as u32,
+                };
+                diags.push(UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_ATOMIC_STORE_MAX_FETCH_ADD_WRAP",
+                    path,
+                    line_num.max(1),
+                    1,
+                    format!(
+                        "store({}, ...) sobre '{}' usado con fetch_add(1) provoca wraparound a 0 y doble ejecución de tareas.",
+                        arg_norm, recv
+                    ),
+                    DiagnosticSeverity::Warning
+                ).with_suggestion("Use fetch_max(n_tasks, Ordering::AcqRel) o una bandera de cancelación atómica separada."));
+            }
+        }
+    }
+
+    /// Busca invocaciones `<recv>.<method>(<arg1>, ...)` en código sanitizado
+    fn find_method_calls(code: &str, method: &str) -> Vec<(String, String, usize)> {
+        let mut results = Vec::new();
+        let bytes = code.as_bytes();
+        let mut search = 0;
+
+        while let Some(rel) = code[search..].find(method) {
+            let abs = search + rel;
+            let after_idx = abs + method.len();
+
+            // Verificar que está precedido por '.' (con posible whitespace)
+            let mut dot_scan = abs;
+            while dot_scan > 0 && bytes[dot_scan - 1].is_ascii_whitespace() {
+                dot_scan -= 1;
+            }
+            let has_dot = dot_scan > 0 && bytes[dot_scan - 1] == b'.';
+
+            // Verificar que después viene '(' (con posible whitespace)
+            let mut paren_idx = after_idx;
+            while paren_idx < bytes.len() && bytes[paren_idx].is_ascii_whitespace() {
+                paren_idx += 1;
+            }
+            let has_paren = paren_idx < bytes.len() && bytes[paren_idx] == b'(';
+
+            if has_dot && has_paren {
+                // Extraer receptor hacia atrás desde dot_scan - 1
+                let mut r_start = dot_scan - 1;
+                while r_start > 0 {
+                    let b = bytes[r_start - 1];
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b.is_ascii_whitespace() {
+                        // Detener si hay dos palabras separadas por whitespace sin '.' entre ellas
+                        if b.is_ascii_whitespace() {
+                            let mut prev_non_ws = r_start - 1;
+                            while prev_non_ws > 0 && bytes[prev_non_ws - 1].is_ascii_whitespace() {
+                                prev_non_ws -= 1;
+                            }
+                            let mut next_non_ws = r_start;
+                            while next_non_ws < dot_scan && bytes[next_non_ws].is_ascii_whitespace() {
+                                next_non_ws += 1;
+                            }
+                            let prev_dot = prev_non_ws > 0 && bytes[prev_non_ws - 1] == b'.';
+                            let next_dot = next_non_ws < dot_scan && bytes[next_non_ws] == b'.';
+                            if !prev_dot && !next_dot {
+                                break;
+                            }
+                        }
+                        r_start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let raw_recv = &code[r_start..dot_scan - 1];
+                let recv: String = raw_recv.chars().filter(|c| !c.is_whitespace()).collect();
+
+                // Extraer primer argumento dentro de (...)
+                let mut arg_end = paren_idx + 1;
+                let mut depth = 1usize;
+                let mut first_arg_end = None;
+                while arg_end < bytes.len() && depth > 0 {
+                    match bytes[arg_end] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 && first_arg_end.is_none() {
+                                first_arg_end = Some(arg_end);
+                            }
+                        }
+                        b']' | b'}' => depth = depth.saturating_sub(1),
+                        b',' if depth == 1 && first_arg_end.is_none() => {
+                            first_arg_end = Some(arg_end);
+                        }
+                        _ => {}
+                    }
+                    arg_end += 1;
+                }
+                if let Some(end_idx) = first_arg_end {
+                    let first_arg = code[paren_idx + 1..end_idx].trim().to_string();
+                    results.push((recv, first_arg, abs));
+                }
+            }
+
+            search = after_idx;
+        }
+
+        results
+    }
+
+    /// Reemplaza comentarios y contenido de strings por espacios/vacío preservando saltos de línea
+    pub(crate) fn sanitize_rust_lines(content: &str) -> Vec<String> {
+        let bytes = content.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+        let mut block_depth = 0usize;
+
+        while i < len {
+            if block_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+
+            // Raw strings r"..." / r#"..."#
+            if bytes[i] == b'r'
+                && let Some((raw_end, _content_start, _content_end)) = Self::try_scan_raw_string(bytes, i) {
+                    out.push_str("\"\"");
+                    for &b in &bytes[i..raw_end] {
+                        if b == b'\n' {
+                            out.push('\n');
+                        }
+                    }
+                    i = raw_end;
+                    continue;
+                }
+
+            // String normal "..."
+            if bytes[i] == b'"' {
+                out.push_str("\"\"");
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        if bytes[i + 1] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Char literal (sin confundir con lifetimes 'a)
+            if bytes[i] == b'\''
+                && let Some(char_end) = Self::try_scan_char_literal(bytes, i) {
+                    out.push_str("''");
+                    i = char_end;
+                    continue;
+                }
+
+            let ch = content[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+
+        out.lines().map(|l| l.to_string()).collect()
     }
 
     /// Detecta y extrae bloques asm!(...) y los valida contra el motor de ASM
     fn audit_embedded_inline_asm(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
-        let mut search_idx = 0;
-        while let Some(asm_start) = content[search_idx..].find("asm!(") {
-            let abs_start = search_idx + asm_start;
-            if let Some(open_paren) = content[abs_start..].find('(') {
-                let body_start = abs_start + open_paren + 1;
-                let mut depth = 1;
-                let mut end_pos = None;
+        let blocks = Self::find_inline_asm_blocks(content);
+        if blocks.is_empty() {
+            return;
+        }
 
-                for (offset, ch) in content[body_start..].char_indices() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end_pos = Some(body_start + offset);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
+        let engine = RuleEngine::new_all_rules();
+        const HEADER_LINES: &str = "section .text\n; @asmlint:pure_kernel\n__rust_inline_asm:\n";
+        const HEADER_LINE_COUNT: u32 = 3;
+
+        for block in blocks {
+            let (extracted_lines, is_att_syntax) =
+                Self::extract_inline_asm_templates(content, block.body_start, block.body_end);
+
+            if is_att_syntax || extracted_lines.is_empty() {
+                continue;
+            }
+
+            let mut wrapped = String::from(HEADER_LINES);
+            for item in &extracted_lines {
+                wrapped.push_str(&item.text);
+                wrapped.push('\n');
+            }
+
+            let mut parser = Parser::new(wrapped.as_bytes());
+            let parsed_lines = parser.parse_all();
+            let issues = engine.analyze(0, &parsed_lines);
+
+            for issue in issues {
+                // Los fragmentos inline asm! normalmente continúan en código Rust sin ret
+                if issue.error_code == ERR_MISSING_FUNCTION_EPILOGUE {
+                    continue;
                 }
 
-                if let Some(abs_end) = end_pos {
-                    let asm_code_raw = &content[body_start..abs_end];
-                    let line_number = content[..abs_start].lines().count() as u32;
+                let rel_idx = issue.line_number.saturating_sub(HEADER_LINE_COUNT + 1) as usize;
+                let (target_line, has_placeholder) = if let Some(src) = extracted_lines.get(rel_idx) {
+                    (src.rust_line, src.has_placeholder)
+                } else {
+                    (block.start_line, false)
+                };
 
-                    let mut extracted_asm = String::new();
-                    for part in asm_code_raw.split(',') {
-                        let trimmed = part.trim();
-                        if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-                            let inner_str = &trimmed[1..trimmed.len() - 1];
-                            extracted_asm.push_str(inner_str);
-                            extracted_asm.push('\n');
+                // Plantillas como `call {sym}` o `jmp {lbl}` en Rust asm! no son etiquetas ASM sin definir
+                if issue.error_code == ERR_UNDEFINED_LABEL_TARGET && has_placeholder {
+                    continue;
+                }
+
+                let sev = match issue.severity {
+                    1 => DiagnosticSeverity::Error,
+                    2 => DiagnosticSeverity::Warning,
+                    _ => DiagnosticSeverity::Note,
+                };
+
+                diags.push(UnifiedDiagnostic::new(
+                    "asm",
+                    format!("0x{:04X}", issue.error_code),
+                    path,
+                    target_line,
+                    1,
+                    format!("Defecto en Ensamblador embebido: Regla 0x{:04X}", issue.error_code),
+                    sev,
+                ));
+            }
+        }
+    }
+
+    fn find_inline_asm_blocks(content: &str) -> Vec<InlineAsmBlock> {
+        let bytes = content.as_bytes();
+        let len = bytes.len();
+        let mut blocks = Vec::new();
+        let mut i = 0usize;
+        let mut line = 1u32;
+        let mut block_depth = 0usize;
+
+        while i < len {
+            if block_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+
+            if bytes[i] == b'r'
+                && let Some((raw_end, _, _)) = Self::try_scan_raw_string(bytes, i) {
+                    line += bytes[i..raw_end].iter().filter(|&&b| b == b'\n').count() as u32;
+                    i = raw_end;
+                    continue;
+                }
+
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        if bytes[i + 1] == b'\n' {
+                            line += 1;
+                        }
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            if bytes[i] == b'\''
+                && let Some(char_end) = Self::try_scan_char_literal(bytes, i) {
+                    i = char_end;
+                    continue;
+                }
+
+            // Detectar asm!( o core::arch::asm!( sin capturar global_asm!( / naked_asm!(
+            if i + 4 <= len && &bytes[i..i + 4] == b"asm!" {
+                let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+                if prev_ok {
+                    let mut p = i + 4;
+                    let mut p_line = line;
+                    while p < len && bytes[p].is_ascii_whitespace() {
+                        if bytes[p] == b'\n' {
+                            p_line += 1;
+                        }
+                        p += 1;
+                    }
+                    if p < len && bytes[p] == b'(' {
+                        let body_start = p + 1;
+                        if let Some((body_end, end_line)) = Self::find_matching_paren(bytes, body_start, p_line) {
+                            blocks.push(InlineAsmBlock {
+                                body_start,
+                                body_end,
+                                start_line: line,
+                            });
+                            i = body_end + 1;
+                            line = end_line;
+                            continue;
                         }
                     }
+                }
+            }
 
-                    if !extracted_asm.is_empty() {
-                        let mut parser = Parser::new(extracted_asm.as_bytes());
-                        let parsed_lines = parser.parse_all();
-                        let engine = RuleEngine::new_all_rules();
-                        let issues = engine.analyze(0, &parsed_lines);
+            if bytes[i] == b'\n' {
+                line += 1;
+            }
+            i += 1;
+        }
 
-                        for issue in issues {
-                            diags.push(UnifiedDiagnostic::new(
-                                "asm",
-                                format!("0x{:04X}", issue.error_code),
-                                path,
-                                line_number + issue.line_number.saturating_sub(1),
-                                1,
-                                format!("Defecto en Ensamblador embebido: Regla 0x{:04X}", issue.error_code),
-                                DiagnosticSeverity::Error
-                            ));
+        blocks
+    }
+
+    fn find_matching_paren(bytes: &[u8], body_start: usize, start_line: u32) -> Option<(usize, u32)> {
+        let len = bytes.len();
+        let mut i = body_start;
+        let mut line = start_line;
+        let mut depth = 1usize;
+        let mut block_depth = 0usize;
+
+        while i < len {
+            if block_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+
+            if bytes[i] == b'r'
+                && let Some((raw_end, _, _)) = Self::try_scan_raw_string(bytes, i) {
+                    line += bytes[i..raw_end].iter().filter(|&&b| b == b'\n').count() as u32;
+                    i = raw_end;
+                    continue;
+                }
+
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        if bytes[i + 1] == b'\n' {
+                            line += 1;
+                        }
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            if bytes[i] == b'\''
+                && let Some(char_end) = Self::try_scan_char_literal(bytes, i) {
+                    i = char_end;
+                    continue;
+                }
+
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((i, line));
+                    }
+                }
+                b'\n' => line += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn extract_inline_asm_templates(
+        content: &str,
+        body_start: usize,
+        body_end: usize,
+    ) -> (Vec<ExtractedAsmLine>, bool) {
+        let base_line = content[..body_start].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        let body = &content[body_start..body_end];
+        let bytes = body.as_bytes();
+        let len = bytes.len();
+
+        let is_att_syntax = Self::check_att_syntax_option(body);
+        let mut extracted = Vec::new();
+        let mut i = 0usize;
+        let mut cur_line = base_line;
+
+        while i < len {
+            // Saltar whitespace y comentarios entre literales de plantilla
+            loop {
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\n' {
+                        cur_line += 1;
+                    }
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    i += 2;
+                    let mut bd = 1usize;
+                    while i < len && bd > 0 {
+                        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                            bd += 1;
+                            i += 2;
+                        } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            bd -= 1;
+                            i += 2;
+                        } else {
+                            if bytes[i] == b'\n' {
+                                cur_line += 1;
+                            }
+                            i += 1;
                         }
                     }
+                    continue;
+                }
+                break;
+            }
 
-                    search_idx = abs_end;
+            if i >= len {
+                break;
+            }
+
+            if bytes[i] == b'"' {
+                let lit_line = cur_line;
+                let (decoded, next_i, next_line) = Self::decode_rust_string(body, i, cur_line);
+                Self::push_decoded_asm_lines(&decoded, lit_line, &mut extracted);
+                i = next_i;
+                cur_line = next_line;
+            } else if bytes[i] == b'r'
+                && let Some((raw_end, c_start, c_end)) = Self::try_scan_raw_string(bytes, i) {
+                    let lit_line = cur_line;
+                    let raw_text = &body[c_start..c_end];
+                    Self::push_decoded_asm_lines(raw_text, lit_line, &mut extracted);
+                    cur_line += bytes[i..raw_end].iter().filter(|&&b| b == b'\n').count() as u32;
+                    i = raw_end;
+                }
+            else if body[i..].starts_with("concat!") {
+                i += "concat!".len();
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\n' {
+                        cur_line += 1;
+                    }
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'(' {
+                    if let Some((c_end, _)) = Self::find_matching_paren(bytes, i + 1, cur_line) {
+                        let inner_slice = &body[i + 1..c_end];
+                        let (inner_lines, _) = Self::extract_inline_asm_templates(
+                            inner_slice,
+                            0,
+                            inner_slice.len(),
+                        );
+                        // Ajustar número de línea respecto a la línea donde inicia concat!
+                        for mut item in inner_lines {
+                            item.rust_line = cur_line + item.rust_line.saturating_sub(1);
+                            extracted.push(item);
+                        }
+                        cur_line += bytes[i..=c_end].iter().filter(|&&b| b == b'\n').count() as u32;
+                        i = c_end + 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }
             } else {
+                // Primer operando / options / clobber_abi alcanzado -> fin de plantillas ASM
                 break;
+            }
+
+            // Consumir coma separadora hacia la siguiente plantilla
+            while i < len && bytes[i].is_ascii_whitespace() {
+                if bytes[i] == b'\n' {
+                    cur_line += 1;
+                }
+                i += 1;
+            }
+            if i < len && bytes[i] == b',' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        (extracted, is_att_syntax)
+    }
+
+    fn check_att_syntax_option(body: &str) -> bool {
+        let clean = Self::sanitize_rust_lines(body).join(" ");
+        if let Some(pos) = clean.find("options") {
+            let after = &clean[pos + "options".len()..];
+            if after.trim_start().starts_with('(') && after.contains("att_syntax") {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn decode_rust_string(src: &str, quote_idx: usize, start_line: u32) -> (String, usize, u32) {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut out = String::new();
+        let mut i = quote_idx + 1;
+        let mut line = start_line;
+
+        while i < len {
+            let b = bytes[i];
+            if b == b'"' {
+                i += 1;
+                break;
+            } else if b == b'\\' && i + 1 < len {
+                match bytes[i + 1] {
+                    b'n' => {
+                        out.push('\n');
+                        i += 2;
+                    }
+                    b'r' => {
+                        i += 2;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'"' => {
+                        out.push('"');
+                        i += 2;
+                    }
+                    b'0' => {
+                        i += 2;
+                    }
+                    b'\n' => {
+                        line += 1;
+                        i += 2;
+                        while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                            i += 1;
+                        }
+                    }
+                    b'\r' if i + 2 < len && bytes[i + 2] == b'\n' => {
+                        line += 1;
+                        i += 3;
+                        while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        let ch = src[i + 1..].chars().next().unwrap_or(' ');
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                }
+            } else {
+                if b == b'\n' {
+                    line += 1;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+
+        (out, i, line)
+    }
+
+    fn push_decoded_asm_lines(decoded: &str, base_rust_line: u32, out: &mut Vec<ExtractedAsmLine>) {
+        for (line_offset, raw_line) in decoded.lines().enumerate() {
+            let rust_line = base_rust_line + line_offset as u32;
+            // En Rust asm! (GAS/LLVM), ';' separa múltiples instrucciones en una línea
+            let mut in_comment = false;
+            let mut cur = String::new();
+            let chars: Vec<char> = raw_line.chars().collect();
+            let mut ci = 0;
+            while ci < chars.len() {
+                let c = chars[ci];
+                if !in_comment && (c == '#' || (c == '/' && ci + 1 < chars.len() && chars[ci + 1] == '/')) {
+                    in_comment = true;
+                }
+                if !in_comment && c == ';' {
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        out.push(ExtractedAsmLine {
+                            rust_line,
+                            has_placeholder: trimmed.contains('{') && trimmed.contains('}'),
+                            text: trimmed.to_string(),
+                        });
+                    }
+                    cur.clear();
+                } else {
+                    cur.push(c);
+                }
+                ci += 1;
+            }
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(ExtractedAsmLine {
+                    rust_line,
+                    has_placeholder: trimmed.contains('{') && trimmed.contains('}'),
+                    text: trimmed.to_string(),
+                });
+            }
+        }
+    }
+
+    fn try_scan_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+        if start >= bytes.len() || bytes[start] != b'r' {
+            return None;
+        }
+        let mut p = start + 1;
+        let mut hashes = 0usize;
+        while p < bytes.len() && bytes[p] == b'#' {
+            hashes += 1;
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b'"' {
+            return None;
+        }
+        let content_start = p + 1;
+        p = content_start;
+        while p < bytes.len() {
+            if bytes[p] == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && p + 1 + matched < bytes.len() && bytes[p + 1 + matched] == b'#' {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    return Some((p + 1 + hashes, content_start, p));
+                }
+            }
+            p += 1;
+        }
+        None
+    }
+
+    fn try_scan_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+        if start + 2 >= bytes.len() || bytes[start] != b'\'' {
+            return None;
+        }
+        if bytes[start + 1] == b'\\' {
+            let mut p = start + 2;
+            while p < bytes.len() && p < start + 10 {
+                if bytes[p] == b'\'' {
+                    return Some(p + 1);
+                }
+                if bytes[p] == b'\n' {
+                    return None;
+                }
+                p += 1;
+            }
+            None
+        } else {
+            let s = std::str::from_utf8(&bytes[start + 1..]).ok()?;
+            let ch = s.chars().next()?;
+            let close = start + 1 + ch.len_utf8();
+            if close < bytes.len() && bytes[close] == b'\'' {
+                Some(close + 1)
+            } else {
+                None
             }
         }
     }
@@ -291,4 +1267,730 @@ impl RustLinter {
         }
         (open, close)
     }
+
+    /// Extrae literales raw de Rust (`r#"..."#`, `r##"..."##`) y valida bloques JS embebidos vía OXC AST (SUG-005).
+    fn audit_embedded_js_literals(
+        path: &Path,
+        content: &str,
+        diags: &mut Vec<UnifiedDiagnostic>,
+    ) {
+        let asm_ranges: Vec<(usize, usize)> = Self::find_inline_asm_blocks(content)
+            .into_iter()
+            .map(|b| (b.body_start, b.body_end))
+            .collect();
+
+        for (raw_start, c_start, c_end) in Self::collect_raw_string_literals(content) {
+            if asm_ranges
+                .iter()
+                .any(|&(s, e)| raw_start >= s && raw_start <= e)
+            {
+                continue;
+            }
+            let inner = &content[c_start..c_end];
+            let prefix_start = raw_start.saturating_sub(180);
+            let prefix_ctx = &content[prefix_start..raw_start];
+
+            if !Self::looks_like_embedded_js(prefix_ctx, inner) {
+                continue;
+            }
+
+            let is_format_macro = prefix_ctx.trim_end().ends_with("format!(");
+            let prepared_owned;
+            let js_src = if is_format_macro && (inner.contains("{{") || inner.contains("}}")) {
+                prepared_owned = Self::normalize_rust_format_braces_in_js(inner);
+                prepared_owned.as_str()
+            } else {
+                inner
+            };
+
+            let (lit_line, lit_col) = offset_to_line_col(content, c_start);
+            let analysis = JsLinter::analyze_full(
+                path,
+                js_src,
+                Some(SourceType::unambiguous()),
+                lit_line,
+                lit_col,
+                false,
+            );
+
+            for d in analysis.diagnostics {
+                if d.code == "JS_SYNTAX_ERROR" {
+                    diags.push(
+                        UnifiedDiagnostic::new(
+                            "rust",
+                            "RUST_EMBEDDED_JS_SYNTAX",
+                            path,
+                            d.line,
+                            d.col,
+                            format!(
+                                "Error de sintaxis en JavaScript embebido dentro de Rust raw string: {}",
+                                d.message
+                            ),
+                            DiagnosticSeverity::Error,
+                        )
+                        .with_suggestion("Corrija la sintaxis JS embebida antes de compilar para evitar widgets o scripts rotos en runtime."),
+                    );
+                } else {
+                    diags.push(d);
+                }
+            }
+        }
+    }
+
+    fn collect_raw_string_literals(content: &str) -> Vec<(usize, usize, usize)> {
+        let bytes = content.as_bytes();
+        let len = bytes.len();
+        let mut results = Vec::new();
+        let mut i = 0usize;
+        let mut block_depth = 0usize;
+
+        while i < len {
+            if block_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+
+            if bytes[i] == b'r'
+                && let Some((raw_end, c_start, c_end)) = Self::try_scan_raw_string(bytes, i)
+            {
+                results.push((i, c_start, c_end));
+                i = raw_end;
+                continue;
+            }
+
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            if bytes[i] == b'\''
+                && let Some(char_end) = Self::try_scan_char_literal(bytes, i)
+            {
+                i = char_end;
+                continue;
+            }
+
+            i += 1;
+        }
+        results
+    }
+
+    fn looks_like_embedded_js(prefix_ctx: &str, inner: &str) -> bool {
+        let trimmed = inner.trim();
+        if trimmed.len() < 16 {
+            return false;
+        }
+        let lower_inner = trimmed.to_ascii_lowercase();
+        let lower_prefix = prefix_ctx.to_ascii_lowercase();
+
+        // Excluir HTML/XML/SVG/CSS/SQL/JSON/código Rust explícito
+        if lower_inner.starts_with("<!doctype")
+            || lower_inner.starts_with("<html")
+            || lower_inner.starts_with("<svg")
+            || lower_inner.starts_with("<style")
+            || lower_inner.starts_with("select ")
+            || lower_inner.starts_with("insert ")
+            || lower_inner.starts_with("create table")
+            || trimmed.starts_with('{') && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+            || trimmed.contains("pub fn ")
+            || trimmed.contains("fn main(")
+            || trimmed.contains("#[test]")
+        {
+            return false;
+        }
+
+        // Marcadores explícitos o de contexto HTTP JS
+        if lower_prefix.contains("@asmlint:js")
+            || lower_prefix.contains("application/javascript")
+            || lower_prefix.contains("text/javascript")
+            || lower_prefix.contains(".js\"")
+        {
+            return true;
+        }
+
+        // Nombre de variable/constante tipo WIDGET_JS / SCRIPT_JS / embed_js
+        let is_js_ident = prefix_ctx
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|tok| !tok.is_empty() && !matches!(*tok, "str" | "String" | "format" | "mut" | "let" | "const" | "static"))
+            .is_some_and(|ident| {
+                let u = ident.to_ascii_uppercase();
+                u.ends_with("_JS") || u.starts_with("JS_") || u.ends_with("_SCRIPT")
+            });
+        if is_js_ident {
+            return true;
+        }
+
+        // Heurística estructural multi-línea de JS real
+        if trimmed.contains('\n') {
+            let mut score = 0u8;
+            for pat in [
+                "(function",
+                "(() =>",
+                "document.getElementById",
+                "document.querySelector",
+                "document.createElement",
+                "window.addEventListener",
+                "=> {",
+                "fetch(",
+                "console.log(",
+            ] {
+                if trimmed.contains(pat) {
+                    score += 1;
+                }
+            }
+            if score >= 2 {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn normalize_rust_format_braces_in_js(inner: &str) -> String {
+        let mut out = String::with_capacity(inner.len());
+        let chars: Vec<char> = inner.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '{' && i + 1 < chars.len() && chars[i + 1] == '{' {
+                out.push('{');
+                i += 2;
+            } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+                out.push('}');
+                i += 2;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Reglas Rust Windows-Safe (`#![windows_subsystem = "windows"]` + `.unwrap()` en handlers de red + async blocking) (SUG-009).
+    fn audit_windows_subsystem_and_handlers(
+        path: &Path,
+        content: &str,
+        diags: &mut Vec<UnifiedDiagnostic>,
+    ) {
+        let clean_lines = Self::sanitize_rust_lines(content);
+        let clean_joined = clean_lines.join("\n");
+
+        // 1. Detectar #![windows_subsystem = "windows"] en archivo actual o crate main.rs
+        let has_win_subsystem = Self::contains_windows_subsystem(content)
+            || Self::sibling_crate_has_windows_subsystem(path);
+
+        if has_win_subsystem {
+            let mut search = 0usize;
+            while let Some(rel) = clean_joined[search..].find("Command::new") {
+                let abs = search + rel;
+                let prev_ok = abs == 0
+                    || !clean_joined.as_bytes()[abs - 1].is_ascii_alphanumeric();
+                if prev_ok {
+                    // Capturar cadena de invocación completa hasta ';' a profundidad 0
+                    let stmt_end = Self::find_statement_semicolon(&clean_joined, abs);
+                    let chain = &clean_joined[abs..stmt_end];
+                    let has_flags_inline = chain.contains("creation_flags") || chain.contains("CREATE_NO_WINDOW");
+
+                    // Si está asignado a variable `let [mut] var = Command::new(...)`, buscar `var.creation_flags(` adelante en el bloque
+                    let line_start = clean_joined[..abs].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                    let stmt_prefix = clean_joined[line_start..abs].trim();
+                    let assigned_var = stmt_prefix
+                        .strip_prefix("let mut ")
+                        .or_else(|| stmt_prefix.strip_prefix("let "))
+                        .and_then(|rest| rest.split('=').next())
+                        .map(|v| v.split(':').next().unwrap_or(v).trim());
+
+                    let lookahead_end = (stmt_end + 480).min(clean_joined.len());
+                    let has_flags_later = assigned_var.is_some_and(|var| {
+                        !var.is_empty()
+                            && clean_joined[stmt_end..lookahead_end]
+                                .contains(&format!("{var}.creation_flags"))
+                    });
+
+                    if !has_flags_inline && !has_flags_later {
+                        let (line_num, col_num) = offset_to_line_col(&clean_joined, abs);
+                        diags.push(
+                            UnifiedDiagnostic::new(
+                                "rust",
+                                "RUST_WIN_SUBSYSTEM_SAFE",
+                                path,
+                                line_num,
+                                col_num,
+                                "Command::new() en binario con `#![windows_subsystem = \"windows\"]` omite `.creation_flags(CREATE_NO_WINDOW)`: abrirá ventanas de consola parpadeantes.",
+                                DiagnosticSeverity::Warning,
+                            )
+                            .with_suggestion("Agregue `.creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) usando `std::os::windows::process::CommandExt`."),
+                        );
+                    }
+                }
+                search = abs + "Command::new".len();
+            }
+        }
+
+        // 2. Detectar .unwrap() / .expect( en handlers de red/HTTP y blocking sleep en async fn
+        let file_has_net_imports = content.contains("TcpStream")
+            || content.contains("TcpListener")
+            || content.contains("HttpRequest")
+            || content.contains("axum::")
+            || content.contains("actix_web::")
+            || content.contains("tiny_http")
+            || content.contains("hyper::");
+
+        let mut brace_depth = 0usize;
+        let mut test_depth: Option<usize> = None;
+        let mut net_handler_depth: Option<usize> = None;
+        let mut async_fn_depth: Option<usize> = None;
+        let mut mutex_lock_in_async = false;
+
+        let mut pending_test = false;
+        let mut sig_buf = String::new();
+        let mut collecting_fn_sig = false;
+
+        for (idx, clean_line) in clean_lines.iter().enumerate() {
+            let line_num = (idx + 1) as u32;
+            let trimmed = clean_line.trim();
+
+            if trimmed.contains("#[cfg(test)]") || trimmed.contains("#[test]") {
+                pending_test = true;
+            }
+
+            if !collecting_fn_sig && Self::line_starts_fn_signature(trimmed) {
+                collecting_fn_sig = true;
+                sig_buf.clear();
+            }
+
+            if collecting_fn_sig {
+                if !sig_buf.is_empty() {
+                    sig_buf.push(' ');
+                }
+                sig_buf.push_str(trimmed);
+            }
+
+            let mut opens_seen = 0usize;
+            for ch in clean_line.chars() {
+                match ch {
+                    '{' => {
+                        opens_seen += 1;
+                        brace_depth += 1;
+                        if pending_test {
+                            if test_depth.is_none() {
+                                test_depth = Some(brace_depth);
+                            }
+                            pending_test = false;
+                        }
+                        if collecting_fn_sig {
+                            if Self::is_network_handler_signature(&sig_buf, file_has_net_imports)
+                                && net_handler_depth.is_none()
+                            {
+                                net_handler_depth = Some(brace_depth);
+                            }
+                            if Self::is_async_fn_signature(&sig_buf) && async_fn_depth.is_none() {
+                                async_fn_depth = Some(brace_depth);
+                                mutex_lock_in_async = false;
+                            }
+                            collecting_fn_sig = false;
+                            sig_buf.clear();
+                        }
+                    }
+                    '}' => {
+                        if test_depth == Some(brace_depth) {
+                            test_depth = None;
+                        }
+                        if net_handler_depth == Some(brace_depth) {
+                            net_handler_depth = None;
+                        }
+                        if async_fn_depth == Some(brace_depth) {
+                            async_fn_depth = None;
+                            mutex_lock_in_async = false;
+                        }
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+
+            if collecting_fn_sig && opens_seen == 0 && trimmed.ends_with(';') {
+                // Declaración de trait sin cuerpo
+                collecting_fn_sig = false;
+                sig_buf.clear();
+            }
+
+            let in_test = test_depth.is_some();
+            if in_test {
+                continue;
+            }
+
+            if net_handler_depth.is_some()
+                && (trimmed.contains(".unwrap()") || trimmed.contains(".expect("))
+                && !trimmed.starts_with("const ")
+            {
+                let col = clean_line
+                    .find(".unwrap()")
+                    .or_else(|| clean_line.find(".expect("))
+                    .unwrap_or(0) as u32
+                    + 1;
+                diags.push(
+                    UnifiedDiagnostic::new(
+                        "rust",
+                        "RUST_WIN_SUBSYSTEM_SAFE",
+                        path,
+                        line_num,
+                        col,
+                        "Uso de `.unwrap()`/`.expect()` dentro de handler de red/HTTP: una petición malformada puede provocar panic y derribar el hilo o servidor.",
+                        DiagnosticSeverity::Warning,
+                    )
+                    .with_suggestion("Propague con `?`, `match` o `unwrap_or_else` devolviendo HTTP 400/500 controlado."),
+                );
+            }
+
+            if async_fn_depth.is_some() {
+                if trimmed.contains("thread::sleep(") {
+                    let col = clean_line.find("thread::sleep(").unwrap_or(0) as u32 + 1;
+                    diags.push(
+                        UnifiedDiagnostic::new(
+                            "rust",
+                            "RUST_BLOCKING_SLEEP_IN_ASYNC",
+                            path,
+                            line_num,
+                            col,
+                            "`std::thread::sleep()` dentro de `async fn` bloquea el hilo trabajador del executor asíncrono.",
+                            DiagnosticSeverity::Performance,
+                        )
+                        .with_suggestion("Use `tokio::time::sleep(...)` o `async_std::task::sleep(...)` en su lugar."),
+                    );
+                }
+
+                if trimmed.contains(".lock()") && trimmed.contains('=') {
+                    mutex_lock_in_async = true;
+                }
+                if mutex_lock_in_async && trimmed.contains("drop(") {
+                    mutex_lock_in_async = false;
+                }
+                if mutex_lock_in_async && trimmed.contains(".await") {
+                    let col = clean_line.find(".await").unwrap_or(0) as u32 + 1;
+                    diags.push(
+                        UnifiedDiagnostic::new(
+                            "rust",
+                            "RUST_MUTEX_ACROSS_AWAIT",
+                            path,
+                            line_num,
+                            col,
+                            "Posible bloqueo: guard de `.lock()` de Mutex mantenido a través de `.await` en `async fn`.",
+                            DiagnosticSeverity::Warning,
+                        )
+                        .with_suggestion("Limite el guard a un bloque `{ ... }` antes de `.await` o use `tokio::sync::Mutex`."),
+                    );
+                    mutex_lock_in_async = false;
+                }
+            }
+        }
+    }
+
+    fn contains_windows_subsystem(content: &str) -> bool {
+        let orig_lines: Vec<&str> = content.lines().collect();
+        let clean_lines = Self::sanitize_rust_lines(content);
+        for (orig, clean) in orig_lines.iter().zip(clean_lines.iter()) {
+            let c_trim: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
+            if c_trim.starts_with("#![windows_subsystem=") {
+                let o_trim: String = orig.chars().filter(|c| !c.is_whitespace()).collect();
+                if o_trim.contains("#![windows_subsystem=\"windows\"]") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn sibling_crate_has_windows_subsystem(path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        for candidate in [parent.join("main.rs"), parent.join("src").join("main.rs")] {
+            if candidate.is_file()
+                && let Ok(text) = std::fs::read_to_string(&candidate)
+                && Self::contains_windows_subsystem(&text)
+            {
+                return true;
+            }
+        }
+        if let Some(cargo_toml) = Self::find_cargo_toml(parent)
+            && let Some(crate_root) = cargo_toml.parent()
+        {
+            let main_rs = crate_root.join("src").join("main.rs");
+            if main_rs.is_file()
+                && let Ok(text) = std::fs::read_to_string(&main_rs)
+                && Self::contains_windows_subsystem(&text)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_statement_semicolon(src: &str, start: usize) -> usize {
+        let bytes = src.as_bytes();
+        let mut p_depth = 0usize;
+        let mut b_depth = 0usize;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'[' => p_depth += 1,
+                b')' | b']' => p_depth = p_depth.saturating_sub(1),
+                b'{' => b_depth += 1,
+                b'}' => {
+                    if b_depth == 0 {
+                        return i;
+                    }
+                    b_depth -= 1;
+                }
+                b';' if p_depth == 0 && b_depth == 0 => return i,
+                _ => {}
+            }
+            i += 1;
+        }
+        bytes.len()
+    }
+
+    fn line_starts_fn_signature(trimmed: &str) -> bool {
+        let t = trimmed
+            .trim_start_matches("pub(crate) ")
+            .trim_start_matches("pub(super) ")
+            .trim_start_matches("pub ")
+            .trim_start_matches("async ")
+            .trim_start_matches("unsafe ");
+        t.starts_with("fn ")
+    }
+
+    fn is_async_fn_signature(sig: &str) -> bool {
+        sig.contains("async fn ")
+    }
+
+    fn is_network_handler_signature(sig: &str, file_has_net_imports: bool) -> bool {
+        let fn_name = sig
+            .split("fn ")
+            .nth(1)
+            .and_then(|rest| rest.split(['(', '<', ' ']).next())
+            .unwrap_or("");
+
+        let name_is_handler = fn_name.starts_with("handle_")
+            || fn_name.starts_with("serve_")
+            || fn_name.starts_with("process_request")
+            || fn_name.starts_with("on_request")
+            || fn_name.ends_with("_handler")
+            || fn_name == "handler";
+
+        let params_are_net = [
+            "TcpStream",
+            "UnixStream",
+            "HttpRequest",
+            "tiny_http::Request",
+            "hyper::Request",
+            "axum::extract::",
+            "actix_web::",
+            "SocketAddr",
+            "WebSocket",
+        ]
+        .iter()
+        .any(|ty| sig.contains(ty));
+
+        params_are_net || (name_is_handler && (file_has_net_imports || sig.contains("Request") || sig.contains("Stream") || fn_name.contains("client") || fn_name.contains("http") || fn_name.contains("api")))
+    }
+
+    /// Extrae llamadas API (`fetch`, `EventSource`, etc.) desde bloques JS embebidos en Rust.
+    pub fn extract_embedded_api_calls(
+        path: &Path,
+        content: &str,
+    ) -> Vec<crate::polyglot::js_engine::ApiCallSite> {
+        let mut calls = Vec::new();
+        let asm_ranges: Vec<(usize, usize)> = Self::find_inline_asm_blocks(content)
+            .into_iter()
+            .map(|b| (b.body_start, b.body_end))
+            .collect();
+
+        for (raw_start, c_start, c_end) in Self::collect_raw_string_literals(content) {
+            if asm_ranges
+                .iter()
+                .any(|&(s, e)| raw_start >= s && raw_start <= e)
+            {
+                continue;
+            }
+            let inner = &content[c_start..c_end];
+            let prefix_start = raw_start.saturating_sub(180);
+            let prefix_ctx = &content[prefix_start..raw_start];
+            if !Self::looks_like_embedded_js(prefix_ctx, inner) {
+                continue;
+            }
+            let (lit_line, lit_col) = offset_to_line_col(content, c_start);
+            let analysis = JsLinter::analyze_full(
+                path,
+                inner,
+                Some(SourceType::unambiguous()),
+                lit_line,
+                lit_col,
+                false,
+            );
+            calls.extend(analysis.api_calls);
+        }
+        calls
+    }
+}
+
+/// Detecta `&ident[..N]` o `&ident[0..N]` con literal numérico sobre nombres típicos de string (riesgo de panic UTF-8).
+fn find_literal_utf8_byte_slice(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find("[") {
+        let lb = pos + rel;
+        let Some(rb_rel) = line[lb + 1..].find(']') else {
+            break;
+        };
+        let rb = lb + 1 + rb_rel;
+        let inner = line[lb + 1..rb].trim();
+
+        // Solo rangos con literal numérico al final: `..10`, `0..10`, `..=10`
+        let is_lit_range = if let Some(rhs) = inner.strip_prefix("..=") {
+            !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_digit())
+        } else if let Some(rhs) = inner.strip_prefix("..") {
+            !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_digit())
+        } else if let Some((lhs, rhs)) = inner.split_once("..") {
+            let rhs_clean = rhs.trim_start_matches('=');
+            !lhs.is_empty()
+                && lhs.bytes().all(|b| b.is_ascii_digit())
+                && !rhs_clean.is_empty()
+                && rhs_clean.bytes().all(|b| b.is_ascii_digit())
+        } else {
+            false
+        };
+
+        if is_lit_range && lb > 0 {
+            let mut start = lb;
+            while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+                start -= 1;
+            }
+            let ident = &line[start..lb];
+            let low = ident.to_ascii_lowercase();
+            let looks_like_str = matches!(
+                low.as_str(),
+                "s" | "str" | "text" | "line" | "msg" | "message" | "title" | "name" | "body" | "content" | "input" | "prompt" | "label" | "trimmed" | "slug" | "summary"
+            ) || low.ends_with("_str")
+                || low.ends_with("_text")
+                || low.ends_with("_name")
+                || low.ends_with("_msg")
+                || low.ends_with("_title");
+
+            // Verificar que hay '&' antes (o que no es una declaración de tipo `[u8; N]`)
+            let prev_before_ident = line[..start].trim_end();
+            let is_ref_slice = prev_before_ident.ends_with('&') || prev_before_ident.ends_with("&mut");
+            if looks_like_str && is_ref_slice {
+                return Some(ident.to_string());
+            }
+        }
+        pos = rb + 1;
+    }
+    None
+}
+
+/// Extrae lifetimes declarados en la cabecera de un bloque `impl<'a, 'b, T>` (ignorando `'static` y `'_`).
+fn extract_impl_declared_lifetimes(trimmed: &str) -> Option<Vec<String>> {
+    let after = trimmed
+        .strip_prefix("unsafe impl")
+        .or_else(|| trimmed.strip_prefix("impl"))?;
+    let rest = after.trim_start();
+    if !rest.starts_with('<') {
+        return None;
+    }
+    let generics = extract_balanced_angles(rest)?;
+    Some(parse_lifetime_params(generics))
+}
+
+/// Extrae lifetimes declarados en los genéricos propios de una función `fn foo<'a, T>(...)`.
+fn extract_fn_declared_lifetimes(trimmed: &str) -> Vec<String> {
+    let pos = if trimmed.starts_with("fn ") {
+        Some(0)
+    } else {
+        trimmed.find(" fn ").map(|i| i + 1)
+    };
+    let Some(fn_pos) = pos else {
+        return Vec::new();
+    };
+    let after_fn = &trimmed[fn_pos + 3..];
+    let after_name = after_fn.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let rest = after_name.trim_start();
+    if !rest.starts_with('<') {
+        return Vec::new();
+    }
+    extract_balanced_angles(rest)
+        .map(parse_lifetime_params)
+        .unwrap_or_default()
+}
+
+fn extract_balanced_angles(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'<' {
+            depth += 1;
+        } else if b == b'>' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[1..i]);
+            }
+        }
+    }
+    None
+}
+
+fn parse_lifetime_params(generics: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in generics.split(',') {
+        let token = part
+            .trim()
+            .split(|c: char| c == ':' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if token.starts_with('\'')
+            && token.len() >= 2
+            && token != "'_"
+            && token != "'static"
+            && token[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            out.push(token.to_string());
+        }
+    }
+    out
 }

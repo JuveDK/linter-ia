@@ -71,3 +71,13 @@ impl UnifiedDiagnostic {
         )
     }
 }
+
+/// Convierte un desplazamiento de byte (UTF-8) en (línea 1-based, columna 1-based).
+pub fn offset_to_line_col(content: &str, byte_offset: usize) -> (u32, u32) {
+    let clamped = byte_offset.min(content.len());
+    let prefix = &content[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+    let last_nl = prefix.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let col = prefix[last_nl..].chars().count() as u32 + 1;
+    (line, col)
+}

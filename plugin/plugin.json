@@ -1,0 +1,13 @@
+{
+  "name": "asmlint-plugin",
+  "version": "1.2.0",
+  "description": "Super Linter Quirúrgico Universal en Rust Puro + MEMORIAx SHM: ASM x86/x64, PE64, Rust, Go, JS/TS (OXC AST), HTML5/CSS3, Python, Lean 4 (.lean), SQL, Shell/PS/Batch, YAML/Docker, JSON/JSONL/CSV/TOML, Cloudflare Workers, Integridad IA, Complejidad, Frozen Contract Lock, Cross-Verify y SARIF/JSON.",
+  "author": "JDK (Juvenal Hernández Córdova)",
+  "suggestedPrompts": [
+    "Escanea este código ASM con las 60 reglas de asmlint",
+    "Audita este repositorio completo en modo universal con contratos congelados y verificación cruzada",
+    "Analiza este módulo Lean 4 para detectar sorry, axiomas personalizados o escape hatches",
+    "Escanea estos scripts Python, SQL, Bash o Dockerfile buscando vulnerabilidades y complejidad",
+    "Sugiere optimizaciones peephole para este bloque ASM"
+  ]
+}

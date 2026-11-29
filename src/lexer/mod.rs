@@ -240,9 +240,9 @@ fn classify_ident(ident: &str) -> TokenKind<'_> {
         "zmm24" | "zmm25" | "zmm26" | "zmm27" | "zmm28" | "zmm29" | "zmm30" | "zmm31" => {
             TokenKind::Register(ident)
         }
-        // Directivas (NASM / MASM / FASM)
+        // Directivas (NASM / MASM / FASM / GAS)
         "default" | "rel" | "bits" | "section" | "segment" | "global" | "extern" | "proc" | "endp" |
-        "align" | "db" | "dw" | "dd" | "dq" | "resb" | "resw" | "resd" | "resq" | "equ" | "times" | "include" | "public" => {
+        "align" | ".align" | ".p2align" | ".balign" | "db" | "dw" | "dd" | "dq" | "resb" | "resw" | "resd" | "resq" | "equ" | "times" | "include" | "public" => {
             TokenKind::Directive(ident)
         }
         // Instrucciones x64 / SIMD / Control / Strings / Arith

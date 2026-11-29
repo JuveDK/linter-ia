@@ -78,7 +78,7 @@ impl LintRule for MicroarchitectureGroupRule {
                 ParsedLine::Directive { name, args, .. } => {
                     let d = name.to_ascii_lowercase();
                     let a = args.join(" ").to_ascii_lowercase();
-                    if d == "align" || a.contains("align") {
+                    if d == "align" || d == ".align" || d == ".p2align" || d == ".balign" || a.contains("align") {
                         last_directive_was_align = true;
                     }
                 }

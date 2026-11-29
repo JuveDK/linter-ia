@@ -333,3 +333,129 @@ fn test_clean_canonical_pe_binary() {
         assert_eq!(crit_errors.len(), 0, "LLM_PENTO_MOA.exe debe tener 0 errores críticos de silicio: {:?}", crit_errors);
     }
 }
+
+// =========================================================================
+// TEST SUG-002 / SUG-003 / SUG-004: Motor Políglota Rust & Inline asm!
+// =========================================================================
+#[test]
+fn test_sug002_rust_inline_asm_no_false_positives() {
+    use asmlint::polyglot::rust_engine::RustLinter;
+
+    let clean_rust_asm = r#"
+pub unsafe fn scale_kernel(ptr: *const f32, mut n: usize) {
+    // SAFETY: ptr es válido durante n iteraciones
+    unsafe {
+        core::arch::asm!("nop", options(nostack));
+        core::arch::asm!(
+            ".p2align 5",
+            "2:",
+            "vmovups ymm0, [{p}]",
+            "add {p}, 32",
+            "sub {cnt}, 1",
+            "mov {tmp}, {cnt}",
+            "jnz 2b",
+            p = inout(reg) ptr => _,
+            cnt = inout(reg) n => _,
+            tmp = out(reg) _,
+            out("ymm0") _,
+            options(nostack),
+            clobber_abi("win64"),
+        );
+    }
+}
+"#;
+    let diags = RustLinter::lint_silicon_only(std::path::Path::new("scale_field_codec.rs"), clean_rust_asm);
+    assert!(diags.is_empty(), "asm! inline limpio en Rust no debe disparar 0x0017/0x0020/0x0008 ni falsos positivos: {:?}", diags);
+
+    let att_rust_asm = r#"
+pub unsafe fn att_block() {
+    // SAFETY: nop AT&T
+    unsafe {
+        core::arch::asm!("movq %rax, %rbx", options(att_syntax, nostack));
+    }
+}
+"#;
+    let att_diags = RustLinter::lint_silicon_only(std::path::Path::new("att.rs"), att_rust_asm);
+    assert!(att_diags.is_empty(), "options(att_syntax) no debe evaluarse como sintaxis Intel: {:?}", att_diags);
+}
+
+#[test]
+fn test_sug002_rust_inline_asm_still_catches_real_defects() {
+    use asmlint::polyglot::rust_engine::RustLinter;
+
+    let buggy_rust_asm = r#"
+pub unsafe fn bad_call() {
+    // SAFETY: prueba de defecto real en asm!
+    unsafe {
+        core::arch::asm!(
+            "sub rsp, 20h",
+            "call writefile",
+            "add rsp, 20h"
+        );
+    }
+}
+"#;
+    let diags = RustLinter::lint_silicon_only(std::path::Path::new("bad_asm.rs"), buggy_rust_asm);
+    let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"0x0001"),
+        "Un defecto real (0x0001 StackMisaligned) dentro de asm! debe seguir reportándose tras arreglar comas: {:?}", diags);
+}
+
+#[test]
+fn test_sug003_rust_hot_loop_thread_scope() {
+    use asmlint::polyglot::rust_engine::RustLinter;
+
+    let rust_code = r#"
+pub fn inference_loop(batches: &[Vec<f32>]) {
+    for batch in batches {
+        std::thread::scope(|s| {
+            s.spawn(|| { let _ = batch.len(); });
+        });
+    }
+    while cond() {
+        std::thread::spawn(|| {});
+    }
+    // Comentario con std::thread::scope(|_| {}) en loop no debe disparar
+    std::thread::scope(|s| {
+        for batch in batches {
+            s.spawn(move || { let _ = batch.len(); });
+        }
+    });
+}
+"#;
+    let diags = RustLinter::lint_silicon_only(std::path::Path::new("seesaw_executor.rs"), rust_code);
+    let scope_hits: Vec<_> = diags.iter().filter(|d| d.code == "RUST_HOT_LOOP_THREAD_SCOPE").collect();
+    assert_eq!(scope_hits.len(), 2, "Debe detectar exactamente los 2 spawns/scopes dentro de bucle y no s.spawn dentro de scope externo: {:?}", scope_hits);
+    assert_eq!(scope_hits[0].line, 4);
+    assert_eq!(scope_hits[1].line, 9);
+}
+
+#[test]
+fn test_sug004_rust_atomic_store_max_fetch_add_wrap() {
+    use asmlint::polyglot::rust_engine::RustLinter;
+
+    let rust_code = r#"
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub struct Pool {
+    next_task: AtomicUsize,
+    other_flag: AtomicUsize,
+}
+
+impl Pool {
+    pub fn worker(&self) -> usize {
+        self.next_task.fetch_add(1, Ordering::AcqRel)
+    }
+
+    pub fn cancel(&self) {
+        self.next_task
+            .store(usize::MAX, Ordering::Release);
+        self.other_flag.store(usize::MAX, Ordering::Release);
+    }
+}
+"#;
+    let diags = RustLinter::lint_silicon_only(std::path::Path::new("silicon_dispatch.rs"), rust_code);
+    let wrap_hits: Vec<_> = diags.iter().filter(|d| d.code == "RUST_ATOMIC_STORE_MAX_FETCH_ADD_WRAP").collect();
+    assert_eq!(wrap_hits.len(), 1, "Debe detectar exactamente el atómico que mezcla store(usize::MAX) y fetch_add(1), sin falso positivo en other_flag: {:?}", wrap_hits);
+    assert_eq!(wrap_hits[0].line, 16);
+}
