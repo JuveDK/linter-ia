@@ -744,7 +744,183 @@ impl WebLinter {
             );
         }
 
+        Self::audit_html_js_second_level(path, content, &mut out.diagnostics);
+
         out
+    }
+
+    /// SUG-024: Auditoría universal de segundo nivel HTML+JS:
+    /// 1) DEAD_CODE_DOM_JS: funciones JS sin callers/on* e IDs referenciados inexistentes en DOM.
+    /// 2) DUPLICATE_LISTENER_OR_TIMER: addEventListener duplicados y setInterval sin clearInterval.
+    /// 3) FRONTEND_BACKEND_CONTRACT: rutas fetch("/...") cruzadas contra .asmlint_contract.lock.
+    fn audit_html_js_second_level(path: &Path, content: &str, diagnostics: &mut Vec<UnifiedDiagnostic>) {
+        // Extraer bloques <script> inline (sin atributo src=)
+        let mut script_blocks: Vec<(usize, String)> = Vec::new();
+        let lower = content.to_ascii_lowercase();
+        let mut search_pos = 0usize;
+        while let Some(rel_start) = lower[search_pos..].find("<script") {
+            let tag_start = search_pos + rel_start;
+            let Some(rel_gt) = lower[tag_start..].find('>') else {
+                break;
+            };
+            let open_tag = &lower[tag_start..tag_start + rel_gt + 1];
+            let body_start = tag_start + rel_gt + 1;
+            let Some(rel_end) = lower[body_start..].find("</script>") else {
+                break;
+            };
+            let body_end = body_start + rel_end;
+            if !open_tag.contains("src=") {
+                script_blocks.push((body_start, content[body_start..body_end].to_string()));
+            }
+            search_pos = body_end + "</script>".len();
+        }
+
+        if script_blocks.is_empty() {
+            return;
+        }
+
+        let all_js: String = script_blocks.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+
+        // 1a) DEAD_CODE_DOM_JS: funciones JS declaradas sin callers ni atributos on*
+        for (block_offset, js) in &script_blocks {
+            for (rel_idx, line) in js.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("export ") {
+                    continue;
+                }
+                let after_fn = trimmed
+                    .strip_prefix("async function ")
+                    .or_else(|| trimmed.strip_prefix("function "));
+                if let Some(rest) = after_fn
+                    && let Some(paren) = rest.find('(')
+                {
+                    let fn_name = rest[..paren].trim();
+                    if !fn_name.is_empty()
+                        && fn_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                    {
+                        let count = count_ident_occurrences(content, fn_name);
+                        if count <= 1 {
+                            let (base_line, _) = offset_to_line_col(content, *block_offset);
+                            diagnostics.push(
+                                UnifiedDiagnostic::new(
+                                    "web",
+                                    "DEAD_CODE_DOM_JS",
+                                    path,
+                                    base_line + rel_idx as u32,
+                                    1,
+                                    format!("Función JS `{fn_name}` declarada sin invocaciones ni manejadores `on*` en el documento."),
+                                    DiagnosticSeverity::Warning,
+                                )
+                                .with_suggestion("Elimine la función muerta o conéctela a su evento/caller correspondiente."),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1b) DEAD_CODE_DOM_JS: IDs referenciados en JS sin elemento en el DOM
+        let dom_ids = collect_dom_ids(content);
+        for (block_offset, js) in &script_blocks {
+            let (base_line, _) = offset_to_line_col(content, *block_offset);
+            for (rel_idx, line) in js.lines().enumerate() {
+                for id_ref in extract_dom_id_refs(line) {
+                    if !dom_ids.contains(&id_ref) {
+                        diagnostics.push(
+                            UnifiedDiagnostic::new(
+                                "web",
+                                "DEAD_CODE_DOM_JS",
+                                path,
+                                base_line + rel_idx as u32,
+                                1,
+                                format!("Referencia JS al id `#{id_ref}` que no existe en el DOM del documento."),
+                                DiagnosticSeverity::Warning,
+                            )
+                            .with_suggestion(format!("Agregue `id=\"{id_ref}\"` en el HTML o corrija el selector.")),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2a) DUPLICATE_LISTENER_OR_TIMER: addEventListener duplicado sobre mismo target+evento
+        let mut seen_listeners: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        for (block_offset, js) in &script_blocks {
+            let (base_line, _) = offset_to_line_col(content, *block_offset);
+            for (rel_idx, line) in js.lines().enumerate() {
+                if let Some((target, event)) = extract_add_event_listener(line) {
+                    let key = (target.clone(), event.clone());
+                    let count = seen_listeners.entry(key).or_insert(0);
+                    *count += 1;
+                    if *count == 2 {
+                        diagnostics.push(
+                            UnifiedDiagnostic::new(
+                                "web",
+                                "DUPLICATE_LISTENER_OR_TIMER",
+                                path,
+                                base_line + rel_idx as u32,
+                                1,
+                                format!("`addEventListener(\"{event}\")` duplicado sobre `{target}`."),
+                                DiagnosticSeverity::Warning,
+                            )
+                            .with_suggestion("Consolide o elimine el listener duplicado para evitar ejecuciones múltiples."),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2b) DUPLICATE_LISTENER_OR_TIMER: setInterval sin clearInterval
+        if all_js.contains("setInterval(") && !all_js.contains("clearInterval") {
+            for (block_offset, js) in &script_blocks {
+                if let Some(rel_idx) = js.lines().position(|l| l.contains("setInterval(")) {
+                    let (base_line, _) = offset_to_line_col(content, *block_offset);
+                    diagnostics.push(
+                        UnifiedDiagnostic::new(
+                            "web",
+                            "DUPLICATE_LISTENER_OR_TIMER",
+                            path,
+                            base_line + rel_idx as u32,
+                            1,
+                            "`setInterval(...)` declarado sin ningún `clearInterval` en el documento: riesgo de fuga de timers.",
+                            DiagnosticSeverity::Warning,
+                        )
+                        .with_suggestion("Guarde el ID del timer y límpielo con `clearInterval(...)` cuando corresponda."),
+                    );
+                    break;
+                }
+            }
+        }
+
+        // 3) FRONTEND_BACKEND_CONTRACT: cruzar fetch("/...") contra .asmlint_contract.lock
+        if let Some(lock_routes) = load_contract_lock_routes(path)
+            && !lock_routes.is_empty()
+        {
+            for (block_offset, js) in &script_blocks {
+                let (base_line, _) = offset_to_line_col(content, *block_offset);
+                for (rel_idx, line) in js.lines().enumerate() {
+                    for fetch_path in extract_relative_fetch_paths(line) {
+                        let norm = fetch_path.split('?').next().unwrap_or(&fetch_path);
+                        let matched = lock_routes.iter().any(|r| route_matches_lock(norm, &r.path));
+                        if !matched {
+                            diagnostics.push(
+                                UnifiedDiagnostic::new(
+                                    "web",
+                                    "FRONTEND_BACKEND_CONTRACT",
+                                    path,
+                                    base_line + rel_idx as u32,
+                                    1,
+                                    format!("Ruta `fetch(\"{norm}\")` no encontrada en `.asmlint_contract.lock`."),
+                                    DiagnosticSeverity::Warning,
+                                )
+                                .with_suggestion("Verifique la ruta en el backend o actualice `.asmlint_contract.lock` con `--freeze-contract`."),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn lint_css(path: &Path, content: &str) -> WebAnalysisOutput {
@@ -1676,4 +1852,202 @@ fn is_layout_animating_css_prop(prop: &str) -> bool {
             | "font-size"
             | "border-width"
     )
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn count_ident_occurrences(haystack: &str, ident: &str) -> usize {
+    if ident.is_empty() {
+        return 0;
+    }
+    let bytes = haystack.as_bytes();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(ident) {
+        let start = pos + rel;
+        let end = start + ident.len();
+        let left_ok = start == 0 || !is_ident_char(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_char(bytes[end]);
+        if left_ok && right_ok {
+            count += 1;
+        }
+        pos = end;
+    }
+    count
+}
+
+fn collect_dom_ids(html: &str) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for pat in ["id=\"", "id='", ".id = \"", ".id = '", ".id=\"", ".id='"] {
+        let quote = if pat.ends_with('"') { '"' } else { '\'' };
+        let mut pos = 0usize;
+        while let Some(rel) = html[pos..].find(pat) {
+            let val_start = pos + rel + pat.len();
+            if let Some(rel_end) = html[val_start..].find(quote) {
+                let id_val = html[val_start..val_start + rel_end].trim();
+                if !id_val.is_empty() && !id_val.contains("${") {
+                    ids.insert(id_val.to_string());
+                }
+                pos = val_start + rel_end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    ids
+}
+
+fn extract_dom_id_refs(line: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    for pat in [
+        "getElementById(\"",
+        "getElementById('",
+        "querySelector(\"#",
+        "querySelector('#",
+        "$(\"#",
+        "$('#",
+    ] {
+        let quote = if pat.contains('"') { '"' } else { '\'' };
+        let mut pos = 0usize;
+        while let Some(rel) = line[pos..].find(pat) {
+            let val_start = pos + rel + pat.len();
+            if let Some(rel_end) = line[val_start..].find(quote) {
+                let id_val = line[val_start..val_start + rel_end].trim();
+                if !id_val.is_empty()
+                    && id_val
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    refs.push(id_val.to_string());
+                }
+                pos = val_start + rel_end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    refs
+}
+
+fn extract_add_event_listener(line: &str) -> Option<(String, String)> {
+    let idx = line.find(".addEventListener(")?;
+    let before = line[..idx].trim();
+    let target = before
+        .split(|c: char| c.is_whitespace() || c == ';' || c == '{' || c == '}')
+        .next_back()?
+        .trim()
+        .to_string();
+    if target.is_empty() {
+        return None;
+    }
+    let after = line[idx + ".addEventListener(".len()..].trim_start();
+    let quote = after.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &after[1..];
+    let end_q = rest.find(quote)?;
+    let event = rest[..end_q].trim().to_string();
+    if event.is_empty() {
+        return None;
+    }
+    Some((target, event))
+}
+
+fn load_contract_lock_routes(file_path: &Path) -> Option<Vec<crate::polyglot::contracts_engine::LockedRoute>> {
+    let mut dir_opt = file_path.parent();
+    for _ in 0..5 {
+        let dir = dir_opt?;
+        let candidate = dir.join(crate::polyglot::contracts_engine::DEFAULT_CONTRACT_LOCK_FILE);
+        if candidate.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&candidate)
+            && let Ok(snap) = serde_json::from_str::<crate::polyglot::contracts_engine::ContractLockSnapshot>(&raw)
+        {
+            return Some(snap.routes);
+        }
+        dir_opt = dir.parent();
+    }
+    None
+}
+
+fn extract_relative_fetch_paths(line: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for pat in ["fetch(\"/", "fetch('/"] {
+        let quote = if pat.contains('"') { '"' } else { '\'' };
+        let mut pos = 0usize;
+        while let Some(rel) = line[pos..].find(pat) {
+            let val_start = pos + rel + pat.len() - 1; // incluye '/'
+            if let Some(rel_end) = line[val_start..].find(quote) {
+                let p = line[val_start..val_start + rel_end].trim();
+                if p.starts_with('/') && !p.starts_with("//") {
+                    paths.push(p.to_string());
+                }
+                pos = val_start + rel_end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    paths
+}
+
+fn route_matches_lock(fetch_path: &str, lock_path: &str) -> bool {
+    if fetch_path == lock_path {
+        return true;
+    }
+    let f_segs: Vec<&str> = fetch_path.trim_matches('/').split('/').collect();
+    let l_segs: Vec<&str> = lock_path.trim_matches('/').split('/').collect();
+    if f_segs.len() != l_segs.len() {
+        return false;
+    }
+    f_segs.iter().zip(l_segs.iter()).all(|(f, l)| {
+        f == l || l.starts_with(':') || (l.starts_with('{') && l.ends_with('}'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn sug_024_detects_dead_code_dom_js_and_duplicate_listener_and_timer() {
+        let html = r#"<!DOCTYPE html>
+<html lang="es">
+<head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Test</title></head>
+<body>
+  <button id="btn-ok" onclick="usedFn()">OK</button>
+  <script>
+    function usedFn() { return 1; }
+    function unusedHelper() { return 2; }
+    const el = document.getElementById("missing-id");
+    const btn = document.getElementById("btn-ok");
+    btn.addEventListener("click", usedFn);
+    btn.addEventListener("click", usedFn);
+    setInterval(() => {}, 1000);
+  </script>
+</body>
+</html>"#;
+        let out = WebLinter::lint_html(&PathBuf::from("index.html"), html);
+        let rules: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(rules.contains(&"DEAD_CODE_DOM_JS"), "Expected DEAD_CODE_DOM_JS in {rules:?}");
+        assert!(
+            rules.contains(&"DUPLICATE_LISTENER_OR_TIMER"),
+            "Expected DUPLICATE_LISTENER_OR_TIMER in {rules:?}"
+        );
+        assert!(
+            !out.diagnostics.iter().any(|d| d.message.contains("usedFn")),
+            "usedFn should not be flagged as dead code"
+        );
+        assert!(
+            out.diagnostics.iter().any(|d| d.message.contains("unusedHelper")),
+            "unusedHelper should be flagged as dead code"
+        );
+        assert!(
+            out.diagnostics.iter().any(|d| d.message.contains("missing-id")),
+            "missing-id should be flagged as missing DOM id"
+        );
+    }
 }

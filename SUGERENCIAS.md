@@ -119,3 +119,9 @@ Estados válidos: `PENDIENTE` | `ACEPTADA` | `IMPLEMENTADA` | `DESCARTADA`
 - **Fecha:** 2026-11-28 13:17 | **Categoría:** `mcp_cli` | **Regla:** `--gate / asmlint_gate` | **Contexto:** `asmlint CLI / MCP (Rust)`
 - **Detalle / Propuesta:** Agregar modo '--gate' (y tool MCP equivalente) que emita un veredicto binario PASS/FAIL combinando: 0 errores críticos de asmlint_scan, complejidad dentro de umbral, contrato .asmlint_contract.lock sin drift, --strict-verify en verde y (opcional) Mutation Score >= umbral. Devuelve salida ultracompacta para que agentes IA se autocorrijan en bucle sin revisión manual línea por línea.
 
+### [SUG-024] Auditoría de segundo nivel HTML+JS: código muerto DOM, listeners duplicados y contratos fetch
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-11-29 15:33 | **Categoría:** `web_css_html` | **Regla:** `DEAD_CODE_DOM_JS, DUPLICATE_LISTENER_OR_TIMER, FRONTEND_BACKEND_CONTRACT` | **Contexto:** `Universal HTML+JS`
+- **Detalle / Propuesta:** Al auditar archivos HTML+JS (ej. index.html), asmlint_scan detecta avisos de primer nivel (catch vacíos, transition: all), pero no detecta: 1) DEAD_CODE_DOM_JS: funciones JS declaradas sin callers ni atributos on* en HTML, o IDs $(...) sin elemento en el DOM; 2) DUPLICATE_LISTENER_OR_TIMER: addEventListener duplicados sobre el mismo selector/ID y setInterval sin clearInterval; 3) FRONTEND_BACKEND_CONTRACT: cruzar rutas fetch("/api/...") en HTML/JS contra las rutas reales del servidor en .asmlint_contract.lock.
+- **Implementación:** `audit_html_js_second_level()` en `src/polyglot/web_engine.rs`. Helpers universales: `count_ident_occurrences`, `collect_dom_ids`, `extract_dom_id_refs`, `extract_add_event_listener`, `load_contract_lock_routes`, `extract_relative_fetch_paths`, `route_matches_lock`. Test: `sug_024_detects_dead_code_dom_js_and_duplicate_listener_and_timer`.
+
