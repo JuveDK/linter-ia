@@ -19,7 +19,7 @@ Sistema de análisis estático de ultra-baja latencia implementado en **Rust nat
 
 3. **Web, Fullstack, Datos y Cloudflare Workers**:
    - **JS/TS/JSX/TSX (`oxc_parser` AST)**: sintaxis, seguridad, promesas flotantes sin `await`/`.catch()` (`JS_FLOATING_PROMISE`) y análisis estructural en milisegundos.
-   - **HTML5/CSS3**: Mobile-First, XSS, Zero-404, animaciones 60fps, accesibilidad (A11y) y rendimiento.
+   - **HTML5/CSS3**: Mobile-First, XSS, Zero-404, animaciones 60fps, accesibilidad (A11y), rendimiento y auditoría de segundo nivel HTML+JS (`DEAD_CODE_DOM_JS`, `DUPLICATE_LISTENER_OR_TIMER`, `FRONTEND_BACKEND_CONTRACT` contra `.asmlint_contract.lock`).
    - **Cruce Fullstack API + Payload**: verifica rutas `fetch()`/`axios` contra endpoints de backend e inspecciona coherencia de campos JSON (`FULLSTACK_API_PAYLOAD_MISMATCH`).
    - **Datos y Cloudflare**: validación de `JSON`/`JSONL`/`CSV`/`TOML`, secretos/placeholders y auditoría de `wrangler.toml`/`wrangler.jsonc` + Workers.
 
@@ -135,7 +135,7 @@ El servidor MCP (`plugin/asmlint_mcp_server.py`) expone 6 herramientas JSON-RPC 
 ## 🔧 Compilación, Pruebas y Sincronización del Plugin
 
 ```powershell
-# Verificación estricta y tests (35 tests integrados)
+# Verificación estricta y tests (37 tests integrados)
 cargo clippy --all-targets -- -D warnings
 cargo test --quiet
 cargo build --release
