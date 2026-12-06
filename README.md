@@ -1,6 +1,23 @@
-# asmlint — Super Linter Quirúrgico Universal en Rust Puro
+# linter-ia (`asmlint`) — Super Linter Quirúrgico Universal en Rust Puro
+
+[![CI](https://github.com/JuveDK/linter-ia/actions/workflows/ci.yml/badge.svg)](https://github.com/JuveDK/linter-ia/actions/workflows/ci.yml)
+[![Release](https://github.com/JuveDK/linter-ia/actions/workflows/release.yml/badge.svg)](https://github.com/JuveDK/linter-ia/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Sistema de análisis estático de ultra-baja latencia implementado en **Rust nativo puro** (cero runtimes externos, integración Zero-Copy SHM con **MEMORIAx v3.0**). Audita desde silicio **x86/x64 Assembly (NASM/MASM/FASM)** y binarios **PE64 (`.exe`/`.dll`)** hasta proyectos completos en **Rust, Go, JS/TS (OXC AST), HTML5/CSS3, Python, Lean 4, SQL, Shell/PowerShell/Batch, YAML/GitHub Actions, Dockerfile, JSON/JSONL/CSV/TOML y Cloudflare Workers**.
+
+---
+
+## 🧠 Sobre el Proyecto y su Creador
+
+> **No soy programador tradicional: dirijo Inteligencia Artificial para diseñar y construir software real.**
+
+`linter-ia` (`asmlint`) nació de una necesidad práctica al desarrollar proyectos complejos con agentes IA: los modelos de lenguaje suelen cometer errores silenciosos cuando no se les audita con rigor — dejar funciones incompletas (`todo!()`, `pass`), escribir **"Tests Teatro"** sin aserciones reales, silenciar advertencias con `#![allow(warnings)]` o `@ts-ignore`, romper contratos entre frontend y backend, o cometer fallos de bajo nivel en Rust y ensamblador.
+
+Este proyecto actúa como un **guardián técnico determinista en Rust nativo** pensado tanto para humanos como para agentes autónomos:
+- **Anti-trampas IA (`ai_integrity_engine`)** + **Mutation Testing quirúrgico (`mutate`)** + **Veredicto binario (`--gate`)** para que la IA se autocorrija sin engañar.
+- **Formato ultracompacto (`--lin`)**: pensado para consumir el mínimo de tokens dentro de la ventana de contexto de cualquier agente IA.
+- **Universal y sin dependencias pesadas**: un único ejecutable compilado en Rust nativo.
 
 ---
 
@@ -164,4 +181,4 @@ cargo build --release
 .\asmlint.exe plugin --lin
 ```
 
-Tras compilar en `--release`, sincronizar `asmlint.exe` y `.agents/skills/asmlint/SKILL.md` hacia `C:\Users\JDK\.gemini\config\plugins\asmlint-plugin\` verificando coincidencia exacta por SHA-256.
+Tras compilar en `--release`, sincronizar `asmlint.exe` y `.agents/skills/asmlint/SKILL.md` hacia `%USERPROFILE%\.gemini\config\plugins\asmlint-plugin\` verificando coincidencia exacta por SHA-256.

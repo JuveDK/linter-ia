@@ -6,6 +6,7 @@ authors = ["JDK <Juvenal Hernández Córdova>"]
 description = "Ultra-fast Pure Rust ASM & Polyglot Linter with Zero-Copy MEMORIAx SHM integration and SIMD acceleration"
 repository = "https://github.com/JuveDK/linter-ia"
 homepage = "https://github.com/JuveDK/linter-ia"
+license = "MIT"
 
 [dependencies]
 ureq = { version = "2.10", default-features = false, features = ["json"] }
