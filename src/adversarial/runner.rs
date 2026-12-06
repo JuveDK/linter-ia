@@ -164,9 +164,11 @@ impl AdversarialRunner {
             // Para garantizar que la ventana aparezca en la pantalla activa del usuario (interactiva),
             // se lanza a través de explorer.exe con cmd.exe /k o wt.exe.
             // Si wt.exe está disponible, se abre como una pestaña/ventana en primer plano; si no, cmd.exe.
-            let wt_path = "C:\\Users\\JDK\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
-            if std::path::Path::new(wt_path).exists() {
-                let status = Command::new(wt_path)
+            let wt_path = std::env::var_os("LOCALAPPDATA")
+                .map(|d| std::path::PathBuf::from(d).join("Microsoft\\WindowsApps\\wt.exe"))
+                .unwrap_or_else(|| std::path::PathBuf::from("wt.exe"));
+            if wt_path.exists() {
+                let status = Command::new(&wt_path)
                     .args([
                         "-w", "0", "nt", "--title", "ASMLINT ADVERSARIAL MONITOR",
                         "cmd.exe", "/k",

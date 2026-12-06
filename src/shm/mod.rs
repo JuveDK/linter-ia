@@ -1,7 +1,9 @@
 pub mod protocol;
 
 use std::ffi::c_void;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     OpenFileMappingA, MapViewOfFile, UnmapViewOfFile,
     FILE_MAP_READ, FILE_MAP_WRITE,
@@ -25,14 +27,21 @@ pub struct ShmHeader {
     pub arg2: u64,
 }
 
+#[cfg(windows)]
 pub struct MemoriaxShm {
     handle: HANDLE,
+    ptr: *mut c_void,
+}
+
+#[cfg(not(windows))]
+pub struct MemoriaxShm {
     ptr: *mut c_void,
 }
 
 unsafe impl Send for MemoriaxShm {}
 unsafe impl Sync for MemoriaxShm {}
 
+#[cfg(windows)]
 impl MemoriaxShm {
     pub fn open() -> Result<Self, String> {
         // SAFETY: Apertura y mapeo de memoria compartida Win32 OpenFileMappingA / MapViewOfFile
@@ -89,6 +98,27 @@ impl MemoriaxShm {
     }
 }
 
+#[cfg(not(windows))]
+impl MemoriaxShm {
+    pub fn open() -> Result<Self, String> {
+        Err("MEMORIAx SHM solo está disponible en Windows".to_string())
+    }
+
+    pub fn header(&self) -> &ShmHeader {
+        // SAFETY: En plataformas no-Windows MemoriaxShm nunca se instancia vía open()
+        unsafe { &*(self.ptr as *const ShmHeader) }
+    }
+
+    pub fn as_mut_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    pub fn is_online(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
 impl Drop for MemoriaxShm {
     fn drop(&mut self) {
         // SAFETY: Desmapeo y cierre de handles Win32 en Drop

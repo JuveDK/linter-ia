@@ -3,7 +3,7 @@
     "asmlint": {
       "command": "python",
       "args": [
-        "C:\\Users\\JDK\\.gemini\\config\\plugins\\asmlint-plugin\\asmlint_mcp_server.py"
+        "<PATH_TO_PLUGIN>/asmlint_mcp_server.py"
       ],
       "tools": {
         "asmlint_scan": {

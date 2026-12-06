@@ -4,6 +4,25 @@ Sistema de análisis estático de ultra-baja latencia implementado en **Rust nat
 
 ---
 
+## ⚡ Instalación en 1 Línea
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/JuveDK/linter-ia/master/install.ps1 | iex
+```
+
+**Linux / macOS:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/JuveDK/linter-ia/master/install.sh | sh
+```
+
+**Vía Cargo (multiplataforma):**
+```bash
+cargo install --git https://github.com/JuveDK/linter-ia --locked
+```
+
+---
+
 ## ⚡ Arquitectura y Motores Políglotas (v3.1 Universal)
 
 1. **ASM x86/x64 y Binarios PE64 (`.asm`, `.exe`, `.dll`)**:

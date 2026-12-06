@@ -1,6 +1,6 @@
 @echo off
 title ASMLINT-ADVERSARIAL // RED-TEAM HACKER ENGINE
-cd /d "d:\PROYECTOS IA\ATIGRAVITY-TOOLS\Linter-IA"
+cd /d "%~dp0"
 echo ======================================================================
 echo  LANZADOR INDEPENDIENTE ASMLINT ADVERSARIAL
 echo ======================================================================

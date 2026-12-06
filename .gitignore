@@ -3,8 +3,11 @@
 asmlint.exe
 *.7z
 *.zip
+*.log
+*.lnk
 
 # Agent Local Ephemeral
 .agents/*
 !.agents/skills/
+
 
