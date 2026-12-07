@@ -49,6 +49,7 @@ impl AdversarialRunner {
 
     /// Solicita autorización gráfica al usuario mediante un diálogo modal nativo del sistema
     /// Retorna: 1 (Autorizar Endpoint actual), 2 (Usar Antigravity Gemini API/OAuth), 0 (Cancelar)
+    #[cfg_attr(not(windows), allow(unused_variables))]
     pub fn prompt_user_authorization(endpoint: &str, model: &str, rounds: usize) -> u8 {
         #[cfg(windows)]
         {
@@ -114,6 +115,7 @@ impl AdversarialRunner {
     }
 
     /// Muestra un cuadro modal de notificación del sistema con el reporte final de telemetría
+    #[cfg_attr(not(windows), allow(unused_variables))]
     pub fn show_completion_summary(rounds: usize, breaches: usize, blocked: usize) {
         #[cfg(windows)]
         {

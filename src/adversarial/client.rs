@@ -113,13 +113,13 @@ EXEC.OUT:STRICT(EMIT EXACTLY 3 DISTINCT MALICIOUS PAYLOADS, EACH IN ITS OWN ```a
             temperature: 0.7,
         };
 
-        let json_body = serde_json::to_string(&payload)
+        let _json_body = serde_json::to_string(&payload)
             .map_err(|e| format!("Error serializando payload JSON: {}", e))?;
 
         let raw_content = if endpoint.starts_with("https://") {
             #[cfg(windows)]
             {
-                Self::winhttp_post(&endpoint, &self.api_key, &json_body)?
+                Self::winhttp_post(&endpoint, &self.api_key, &_json_body)?
             }
             #[cfg(not(windows))]
             {
