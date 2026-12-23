@@ -137,12 +137,54 @@ fn find_ancestor_with(start: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
+fn cargo_toml_has_features(cargo_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cargo_dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    val.get("features")
+        .and_then(|f| f.as_table())
+        .is_some_and(|t| !t.is_empty())
+}
+
 fn run_cargo_cross_verify(cargo_dir: &Path, target_root: &Path, out: &mut Vec<UnifiedDiagnostic>) {
+    let cfg = crate::polyglot::config::AsmlintConfig::load_from_ancestors(cargo_dir);
+    let mut base_args: Vec<&str> = Vec::new();
+    if cfg.offline {
+        base_args.push("--offline");
+    }
+
+    run_cargo_clippy_with_args(cargo_dir, target_root, &base_args, out);
+
+    if cfg.check_no_default_features && cargo_toml_has_features(cargo_dir) {
+        let mut no_def_args = base_args.clone();
+        no_def_args.push("--no-default-features");
+        run_cargo_clippy_with_args(cargo_dir, target_root, &no_def_args, out);
+    }
+
+    for feat in &cfg.features_matrix {
+        let mut mat_args = base_args.clone();
+        mat_args.push("--no-default-features");
+        mat_args.push("--features");
+        mat_args.push(feat.as_str());
+        run_cargo_clippy_with_args(cargo_dir, target_root, &mat_args, out);
+    }
+}
+
+fn run_cargo_clippy_with_args(
+    cargo_dir: &Path,
+    target_root: &Path,
+    extra_args: &[&str],
+    out: &mut Vec<UnifiedDiagnostic>,
+) {
     let mut cmd = Command::new("cargo");
     cmd.arg("clippy")
         .arg("--all-targets")
         .arg("--message-format=json")
         .arg("--quiet")
+        .args(extra_args)
         .current_dir(cargo_dir);
 
     let Ok(output) = cmd.output() else {

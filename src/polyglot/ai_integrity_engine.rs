@@ -35,6 +35,8 @@ impl AiIntegrityLinter {
             audit_taint_and_ai_footguns(path, content, lang, &mut diags);
         }
 
+        audit_weak_parity_tolerances(path, content, &mut diags);
+
         diags
     }
 }
@@ -1102,4 +1104,54 @@ fn contains_ident_arg(line: &str, ident: &str) -> bool {
         pos = abs + ilen;
     }
     false
+}
+
+/// SUG-032: Detecta tolerancias sospechosamente flojas en tests marcados como `exact`, `parity` u `oracle`.
+fn audit_weak_parity_tolerances(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
+    let mut in_strict_test = false;
+    for (idx, line) in content.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if (lower.contains("fn ") || lower.contains("def test_") || lower.contains("it(") || lower.contains("test("))
+            && (lower.contains("exact") || lower.contains("parity") || lower.contains("oracle"))
+        {
+            in_strict_test = true;
+            continue;
+        }
+        if in_strict_test && line.trim() == "}" {
+            in_strict_test = false;
+            continue;
+        }
+        if !in_strict_test || line.trim_start().starts_with("//") || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let weak_tol = lower.contains("< 1e-2")
+            || lower.contains("< 1e-1")
+            || lower.contains("< 0.01")
+            || lower.contains("< 0.1")
+            || lower.contains("> 0.99");
+        if weak_tol {
+            diags.push(UnifiedDiagnostic::new(
+                "ai_integrity",
+                "AI_TEST_WEAK_TOLERANCE",
+                path,
+                (idx + 1) as u32,
+                1,
+                "Tolerancia floja (`1e-2`/`0.01`/`0.99`) dentro de un test `exact`/`parity`/`oracle`.",
+                DiagnosticSeverity::Warning,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod weak_tolerance_tests {
+    use super::*;
+
+    #[test]
+    fn detecta_tolerancia_floja_en_test_parity() {
+        let src = "fn test_kernel_parity() {\n    assert!((a - b).abs() < 1e-2);\n}\n";
+        let mut diags = Vec::new();
+        audit_weak_parity_tolerances(Path::new("parity_test.rs"), src, &mut diags);
+        assert!(diags.iter().any(|d| d.code == "AI_TEST_WEAK_TOLERANCE" && d.line == 2));
+    }
 }

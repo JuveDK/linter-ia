@@ -1,4 +1,5 @@
 pub mod diagnostic;
+pub mod config;
 pub mod rust_engine;
 pub mod go_engine;
 pub mod js_engine;

@@ -48,6 +48,8 @@ impl RustLinter {
         Self::audit_embedded_inline_asm(path, content, &mut diagnostics);
         Self::audit_embedded_js_literals(path, content, &mut diagnostics);
         Self::audit_windows_subsystem_and_handlers(path, content, &mut diagnostics);
+        Self::audit_no_libm_opt_in(path, content, &mut diagnostics);
+        Self::audit_win32_com_ffi_lifecycle(path, content, &mut diagnostics);
         diagnostics
     }
 
@@ -1287,8 +1289,7 @@ impl RustLinter {
                 continue;
             }
             let inner = &content[c_start..c_end];
-            let prefix_start = raw_start.saturating_sub(180);
-            let prefix_ctx = &content[prefix_start..raw_start];
+            let prefix_ctx = utf8_prefix_before(content, raw_start, 180);
 
             if !Self::looks_like_embedded_js(prefix_ctx, inner) {
                 continue;
@@ -1845,8 +1846,7 @@ impl RustLinter {
                 continue;
             }
             let inner = &content[c_start..c_end];
-            let prefix_start = raw_start.saturating_sub(180);
-            let prefix_ctx = &content[prefix_start..raw_start];
+            let prefix_ctx = utf8_prefix_before(content, raw_start, 180);
             if !Self::looks_like_embedded_js(prefix_ctx, inner) {
                 continue;
             }
@@ -1993,4 +1993,147 @@ fn parse_lifetime_params(generics: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Devuelve un prefijo seguro hasta `lookback_bytes` antes de `end` ajustado a frontera UTF-8.
+fn utf8_prefix_before(content: &str, end: usize, lookback_bytes: usize) -> &str {
+    let mut start = end.saturating_sub(lookback_bytes).min(end);
+    while start < end && !content.is_char_boundary(start) {
+        start += 1;
+    }
+    &content[start..end]
+}
+
+#[cfg(test)]
+mod tests_utf8_prefix {
+    use super::*;
+
+    #[test]
+    fn no_paniquea_con_caracteres_multibyte_en_frontera_180_bytes() {
+        let mut src = String::from("// ");
+        while src.len() < 250 {
+            src.push('á');
+        }
+        src.push_str("\nlet js = r#\"const x = 1;\"#;\n");
+        let diags = RustLinter::lint_silicon_only(Path::new("utf8_test.rs"), &src);
+        let calls = RustLinter::extract_embedded_api_calls(Path::new("utf8_test.rs"), &src);
+        assert!(diags.is_empty());
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn no_libm_opt_in_detecta_transcendentales_fuera_de_tests() {
+        let src = "// @asmlint:no_libm\nfn f(x: f32) -> f32 { x.sin() }\n#[cfg(test)]\nmod tests { fn t(x: f32) -> f32 { x.cos() } }\n";
+        let diags = RustLinter::lint_silicon_only(Path::new("dsp.rs"), src);
+        assert!(diags.iter().any(|d| d.code == "RUST_NO_LIBM_IN_PROD" && d.line == 2));
+        assert!(!diags.iter().any(|d| d.code == "RUST_NO_LIBM_IN_PROD" && d.line == 4));
+    }
+
+    #[test]
+    fn win32_ffi_detecta_transmute_sin_null_check_y_leak() {
+        let src = "unsafe fn load() {\n    let lib = LoadLibraryA(c\"a.dll\".as_ptr());\n    let p = GetProcAddress(lib, c\"fn\".as_ptr());\n    let f: fn() = core::mem::transmute(p);\n}\n";
+        let diags = RustLinter::lint_silicon_only(Path::new("ffi.rs"), src);
+        assert!(diags.iter().any(|d| d.code == "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED"));
+        assert!(diags.iter().any(|d| d.code == "RUST_FFI_WIN32_HANDLE_LEAK"));
+    }
+}
+
+#[allow(clippy::items_after_test_module)]
+impl RustLinter {
+    /// SUG-028: Regla opt-in `RUST_NO_LIBM_IN_PROD` (activada por `.asmlint.toml` `no_libm = true` o `// @asmlint:no_libm`).
+    fn audit_no_libm_opt_in(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
+        let has_directive = content.lines().take(20).any(|l| l.contains("@asmlint:no_libm"));
+        let enabled = has_directive || crate::polyglot::config::AsmlintConfig::load_from_ancestors(path).no_libm;
+        if !enabled {
+            return;
+        }
+
+        const LIBM_CALLS: &[&str] = &[
+            ".sin()", ".cos()", ".tan()", ".exp()", ".exp2()", ".ln()", ".log2()", ".log10()",
+            ".powf(", ".tanh()", ".atan2(",
+        ];
+
+        let mut in_cfg_test = false;
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[cfg(test)]") {
+                in_cfg_test = true;
+                continue;
+            }
+            if in_cfg_test || trimmed.starts_with("//") {
+                continue;
+            }
+            for pat in LIBM_CALLS {
+                if let Some(col) = line.find(pat) {
+                    diags.push(UnifiedDiagnostic::new(
+                        "rust",
+                        "RUST_NO_LIBM_IN_PROD",
+                        path,
+                        (idx + 1) as u32,
+                        (col + 1) as u32,
+                        format!("Llamada implícita a libm `{pat}` en código de producción con `no_libm` activo."),
+                        DiagnosticSeverity::Warning,
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// SUG-029: Auditor FFI Win32/COM (transmute sin `.is_null()` y handles sin liberación).
+    fn audit_win32_com_ffi_lifecycle(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
+        let lines: Vec<&str> = content.lines().collect();
+        let has_free_library = content.contains("FreeLibrary");
+        let has_co_uninit = content.contains("CoUninitialize");
+
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if (line.contains("LoadLibraryA(") || line.contains("LoadLibraryW(")) && !has_free_library {
+                diags.push(UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_FFI_WIN32_HANDLE_LEAK",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "LoadLibraryA/W sin FreeLibrary correspondiente en el módulo (posible fuga de handle).",
+                    DiagnosticSeverity::Warning,
+                ));
+            }
+            if (line.contains("CoInitializeEx(") || line.contains("CoInitialize(")) && !has_co_uninit {
+                diags.push(UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_FFI_WIN32_COM_LEAK",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "CoInitialize/CoInitializeEx sin CoUninitialize correspondiente en el módulo.",
+                    DiagnosticSeverity::Warning,
+                ));
+            }
+            if line.contains("GetProcAddress(") {
+                let window_end = (idx + 6).min(lines.len());
+                let slice = &lines[idx..window_end];
+                let has_null_check = slice.iter().any(|l| l.contains(".is_null()") || l.contains("== std::ptr::null") || l.contains("NonNull::new"));
+                if !has_null_check {
+                    for (offset, wline) in slice.iter().enumerate() {
+                        if wline.contains("transmute") {
+                            diags.push(UnifiedDiagnostic::new(
+                                "rust",
+                                "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED",
+                                path,
+                                (idx + offset + 1) as u32,
+                                1,
+                                "`transmute` sobre puntero de `GetProcAddress` sin comprobar `.is_null()` antes.",
+                                DiagnosticSeverity::Error,
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

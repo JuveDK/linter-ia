@@ -125,3 +125,43 @@ Estados válidos: `PENDIENTE` | `ACEPTADA` | `IMPLEMENTADA` | `DESCARTADA`
 - **Detalle / Propuesta:** Al auditar archivos HTML+JS (ej. index.html), asmlint_scan detecta avisos de primer nivel (catch vacíos, transition: all), pero no detecta: 1) DEAD_CODE_DOM_JS: funciones JS declaradas sin callers ni atributos on* en HTML, o IDs $(...) sin elemento en el DOM; 2) DUPLICATE_LISTENER_OR_TIMER: addEventListener duplicados sobre el mismo selector/ID y setInterval sin clearInterval; 3) FRONTEND_BACKEND_CONTRACT: cruzar rutas fetch("/api/...") en HTML/JS contra las rutas reales del servidor en .asmlint_contract.lock.
 - **Implementación:** `audit_html_js_second_level()` en `src/polyglot/web_engine.rs`. Helpers universales: `count_ident_occurrences`, `collect_dom_ids`, `extract_dom_id_refs`, `extract_add_event_listener`, `load_contract_lock_routes`, `extract_relative_fetch_paths`, `route_matches_lock`. Test: `sug_024_detects_dead_code_dom_js_and_duplicate_listener_and_timer`.
 
+### [SUG-025] Auditor estatico de kernels CUDA PTX embebidos en strings Rust
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-23 18:04 | **Categoría:** `new_rule` | **Regla:** `PTX_EMBEDDED_STATIC_AUDIT` | **Contexto:** `LLM-MATE / src/gpu/cuda_ptx_{qwen,moe}_kernels.rs (Rust + PTX 7.0 sm_61)`
+- **Detalle / Propuesta:** Hoy rust_engine audita asm!() x86-64, JS embebido y emisores SPIR-V, pero no analiza kernels CUDA PTX embebidos en strings Rust (.version, .target sm_XX, .entry). Mejora propuesta: extraer bloques PTX embebidos y auditar: (1) bar.sync dentro de ramas divergentes (riesgo de deadlock/TDR en GPU), (2) branch condicional justo antes de ld.global.nc.v4.u32 en kernels densos (destruye ILP en Pascal sm_61), (3) etiquetas de salto (@%p bra LABEL) huerfanas o duplicadas, (4) registros %r/%f/%rd/%p usados sin declarar o fuera de rango, y (5) instrucciones incompatibles con el .target sm_XX declarado (ej. dp4a en <sm_61 o mma.sync en sm_61).
+
+### [SUG-026] Pase estatico rapido (<50ms) por archivo, cache por hash y configuracion .asmlint.toml
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-23 18:05 | **Categoría:** `mcp_cli` | **Regla:** `ASMLINT_FAST_STATIC_AND_CONFIG_TOML` | **Contexto:** `Linter-IA / asmlint_scan + cross_verify.rs`
+- **Detalle / Propuesta:** Escanear un unico archivo .rs con asmlint_scan (sin strict_verify) tarda ~16-19s porque invoca cargo clippy sobre todo el workspace en cada llamada. Mejora propuesta: (1) mantener asmlint_scan en pase estatico Pure-Rust (<50ms) cuando strict_verify=false, reservando cargo clippy para strict_verify=true / asmlint_gate; (2) anadir cache por hash de contenido; y (3) soportar un archivo .asmlint.toml en la raiz del proyecto para configurar reglas por repositorio (no_libm, max_cyclomatic, hot_path_files, features_matrix).
+
+### [SUG-027] Cross-verify Rust multi-feature (--no-default-features) y soporte --offline
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-23 18:05 | **Categoría:** `polyglot_rust_go` | **Regla:** `CROSS_VERIFY_CARGO_MULTI_FEATURE_OFFLINE` | **Contexto:** `LLM-MATE / Linter-IA src/polyglot/cross_verify.rs (Rust)`
+- **Detalle / Propuesta:** En cross_verify.rs, run_cargo_cross_verify ejecuta solo cargo clippy con features por defecto. En proyectos con features opcionales (ej. gpu-vulkan vs cpu-only), un cambio puede compilar limpio en default y romper --no-default-features (ej. metodo bajo #[cfg(feature = "gpu-vulkan")] llamado desde codigo comun). Mejora propuesta: detectar [features] en Cargo.toml (o features_matrix en .asmlint.toml), pasar --offline cuando este disponible/configurado para evitar bloqueos de red, y validar tambien --no-default-features.
+
+### [SUG-028] Regla opt-in RUST_NO_LIBM_IN_PROD para detectar transcendentales libm fuera de tests
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-23 18:05 | **Categoría:** `new_rule` | **Regla:** `RUST_NO_LIBM_IN_PROD` | **Contexto:** `LLM-MATE / src/{neural_engine,sovereign_absorb_engine,voice_duplex}.rs (Rust)`
+- **Detalle / Propuesta:** En motores bare-metal, DSP y ML con politica 0 libm, llamadas implicitas a libm (.sin(), .cos(), .tan(), .exp(), .exp2(), .ln(), .log2(), .log10(), .powf(), .tanh(), .atan2()) fuera de #[cfg(test)] pasan desapercibidas para el linter estatico y obligan a barridos manuales. Mejora propuesta: nueva regla opt-in (activada por .asmlint.toml no_libm=true o directiva // @asmlint:no_libm) que reporte cualquier invocacion a transcendentales de libm en codigo de produccion excluyendo #[cfg(test)].
+
+### [SUG-029] Auditor FFI Win32 y ciclo de vida COM dinamico (clashing extern, leaks RAII, null transmute)
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-23 18:05 | **Categoría:** `security` | **Regla:** `RUST_FFI_WIN32_COM_LIFECYCLE` | **Contexto:** `LLM-MATE / src/voice_duplex.rs + src/gpu/cuda_ptx_backend.rs (Rust Win32 FFI)`
+- **Detalle / Propuesta:** Al implementar FFI dinamico Win32/COM en Rust (ej. WASAPI via ole32.dll y CUDA via nvcuda.dll), ocurrieron y son frecuentes tres fallos reales: (1) clashing_extern_declarations entre modulos del mismo crate (LoadLibraryA/GetProcAddress con *const c_char en un archivo vs *const u8 en otro), (2) fugas de handles/COM (LoadLibraryA sin FreeLibrary/Drop RAII, CoInitializeEx sin CoUninitialize, CoCreateInstance sin IUnknown::Release), y (3) core::mem::transmute sobre puntero de GetProcAddress sin comprobar .is_null() antes. Mejora propuesta: auditor estatico FFI/COM Win32 para Rust.
+
+### [SUG-030] Reglas AVX2/Win64 para core::arch::asm! (spills ymm6..15, vzeroupper faltante y prefetchnta L3)
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-23 18:05 | **Categoría:** `polyglot_rust_go` | **Regla:** `RUST_INLINE_ASM_SILICON_ABI` | **Contexto:** `LLM-MATE / src/cpu_asm.rs (Rust + x86_64 AVX2/FMA3 Win64)`
+- **Detalle / Propuesta:** Al escribir kernels inline core::arch::asm! AVX2/FMA3 en Rust para Windows x64, tres bugs de silicio de alto costo no tienen alerta hoy: (1) uso de registros no-volatiles Win64 xmm6..xmm15/ymm6..ymm15 dentro de kernels calientes novz (genera spills silenciosos de ABI Win64 en prologo/epilogo), (2) bloques asm! con instrucciones AVX/AVX2 (vfmadd*, vpadd*, vmovdqu ymm*) sin vzeroupper (respetando anotacion // @asmlint:no_vzeroupper para helpers internos), y (3) uso de prefetchnta sobre buffers reutilizados en L3 (expulsa L3 y degrada rendimiento).
+
+### [SUG-031] Analisis de 1 salto para alocaciones ocultas en bucles calientes y directivas hot_path/cold_path
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-23 18:05 | **Categoría:** `polyglot_rust_go` | **Regla:** `RUST_HOT_PATH_INTERPROCEDURAL_ALLOC` | **Contexto:** `LLM-MATE / src/tool_router_mod2.rs (Rust)`
+- **Detalle / Propuesta:** RUST_HOT_PATH_HEAP_ALLOC detecta String/Vec literales dentro de un bucle pero: (1) genera ruido en bucles frios de CLI/parseo de arranque y (2) no detecta alocaciones ocultas de 1 salto (llamar dentro de un bucle a un helper local como model.new_kv_cache() o fn que retorna Vec/struct con Vec, lo cual duplico la latencia de mod2-route de 550us a 1079us). Mejora propuesta: analisis inter-procedural ligero de 1 salto para detectar llamadas alocadoras dentro de bucles en rutas calientes + directivas // @asmlint:hot_path y // @asmlint:cold_path.
+
+### [SUG-032] Detector anti-trampas de tolerancias flojas en tests de paridad y drift numerico (_mm256_hadd_ps)
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-23 18:05 | **Categoría:** `ai_integrity` | **Regla:** `AI_TEST_WEAK_TOLERANCE_AND_NUMERIC_DRIFT` | **Contexto:** `LLM-MATE / src/{cpu_asm,neural_engine,sovereign_absorb_engine}.rs (Rust)`
+- **Detalle / Propuesta:** Extender ai_integrity_engine para atrapar trampas y regresiones numericas sutiles: (1) tolerancias sospechosamente flojas en tests marcados como exactos/paridad (ej. cos > 0.99 o abs() < 1e-2 en tests con nombre exact/parity/oracle), (2) uso de _mm256_hadd_ps en kernels que exigen paridad bit-a-bit 0 ULP (cambia el orden asociativo de suma vs hsum256_ps e introduce drift de ULP), y (3) acumulacion f32 ingenua en bucles largos de reduccion sin f64/Dekker cuando se solicita precision exacta.
+
