@@ -570,7 +570,7 @@ mod tests {
         min_score: 50.0,
         timeout_secs: 10,
         test_cmd: Some(
-            "python -c \"import sample; assert sample.ok(1) is True; assert sample.ok(2) is False\""
+            "python -B -c \"import sample; assert sample.ok(1) is True; assert sample.ok(2) is False\""
                 .to_string(),
         ),
     };
