@@ -938,7 +938,11 @@ fn emit_polyglot_report(
     if opts.lin {
         let err_n = poly_diags
             .iter()
-            .filter(|d| matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Security))
+            .filter(|d| matches!(d.severity, DiagnosticSeverity::Error))
+            .count();
+        let sec_n = poly_diags
+            .iter()
+            .filter(|d| matches!(d.severity, DiagnosticSeverity::Security))
             .count();
         let warn_n = poly_diags
             .iter()
@@ -950,15 +954,20 @@ fn emit_polyglot_report(
             .count();
 
         if poly_diags.is_empty() {
-            println!("LINT:OK|E=0|W=0|P=0");
+            println!("LINT:OK|E=0|S=0|W=0|P=0");
         } else {
-            let status = if err_n > 0 { "FAIL" } else { "OK" };
+            let status = if err_n > 0 || sec_n > 0 { "FAIL" } else { "OK" };
             println!(
-                "LINT:{status}|E={err_n}|W={warn_n}|P={perf_n}|POLY:COUNT:{}[",
+                "LINT:{status}|E={err_n}|S={sec_n}|W={warn_n}|P={perf_n}|POLY:COUNT:{}[",
                 poly_diags.len()
             );
+            let base = Path::new(target_path);
             for d in poly_diags {
-                println!("  {}", d.to_lin_compact());
+                if show_file {
+                    println!("  {}", d.to_lin_compact_rel(base));
+                } else {
+                    println!("  {}", d.to_lin_compact());
+                }
             }
             println!("]");
         }

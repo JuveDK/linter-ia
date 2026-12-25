@@ -200,3 +200,53 @@ Estados válidos: `PENDIENTE` | `ACEPTADA` | `IMPLEMENTADA` | `DESCARTADA`
 - **Fecha:** 2026-12-25 09:51 | **Categoría:** `mcp_cli` | **Regla:** `ASMLINT_LIN_HEADER_EWP_AND_COLD_PATH_TOML` | **Contexto:** `Linter-IA / .asmlint.toml + salida formato lin`
 - **Detalle / Propuesta:** (1) En formato compacto `lin`, la cabecera no distingue explícitamente el conteo por severidad entre errores bloqueantes (`E`), warnings (`W`) y pistas de rendimiento/estilo (`P`), dificultando el triaje rápido en agentes IA; proponer cabecera estructurada `LINT:OK|E=0|W=2|P=1` / `LINT:FAIL|E=1|W=2|P=0`. (2) `.asmlint.toml` ya soporta `hot_path_files`, pero en archivos explícitamente fríos (CLI, carga de modelos en arranque, parsers offline) las reglas `RUST_HOT_PATH_*` generan ruido evitable; añadir la clave `cold_path_files = ["src/main.rs", "src/*_loader.rs"]` (con soporte glob) para suprimir automáticamente advertencias de hot-path en archivos declarados como cold-path.
 
+### [SUG-040] Soportar exclude_paths en .asmlint.toml y mostrar rutas relativas en salida lin de carpetas
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:15 | **Categoría:** `mcp_cli` | **Regla:** `ASMLINT_EXCLUDE_PATHS_AND_RELPATH_IN_LIN` | **Contexto:** `LLM-MATE / escaneo de workspace completo con carpeta OBSOLETOS/`
+- **Detalle / Propuesta:** Al escanear una carpeta raíz de proyecto (`D:\PROYECTOS IA\LLM-MATE\LLM-MATE`), `asmlint` desciende también a carpetas de archivo histórico/backup como `OBSOLETOS\LLM_MATE_PORTABLE_USB\` y en formato `lin` emite solo el basename (`@cpu_asm.rs:103:1`, `@harness.html:645:1`), haciendo indistinguibles copias obsoletas del código activo `src/cpu_asm.rs` y `harness.html` (generó 4 falsos positivos `E` de `vzeroupper` y 7 `W` de `no_libm` inexistentes en `src/`). Mejora propuesta: (1) añadir `exclude_paths = ["OBSOLETOS/**", "_backup*/**"]` (globs + respeto opcional a `.gitignore`) en `.asmlint.toml`, y (2) mostrar ruta relativa al root escaneado (`@src/cpu_asm.rs:103:1` vs `@OBSOLETOS/.../cpu_asm.rs:103:1`) cuando se audita un directorio.
+
+### [SUG-041] Exponer parametro changed_hunks en el schema MCP de asmlint_scan y asmlint_gate
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:15 | **Categoría:** `mcp_cli` | **Regla:** `ASMLINT_CHANGED_HUNKS` | **Contexto:** `Linter-IA / servidor MCP asmlint_scan y asmlint_gate`
+- **Detalle / Propuesta:** `SUG-038` (`--changed-hunks`) figura como `IMPLEMENTADA`, pero el `inputSchema` MCP de `asmlint_scan` y `asmlint_gate` todavía no expone el parámetro booleano `changed_hunks` (solo expone `changed_only`), impidiendo a los agentes IA invocar la auditoría incremental por hunks desde MCP. Mejora propuesta: agregar `changed_hunks: boolean` al schema de `asmlint_scan` y `asmlint_gate` en el servidor MCP y mapearlo a `--changed-hunks`.
+
+### [SUG-042] Detectar std::thread::scope a 1 salto desde bucles calientes (helpers matvec/step/forward)
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:15 | **Categoría:** `polyglot_rust_go` | **Regla:** `RUST_HOT_LOOP_INDIRECT_THREAD_SCOPE` | **Contexto:** `LLM-MATE / src/qwen3_tts_talker.rs (Rust AVX2 CodePredictor5L)`
+- **Detalle / Propuesta:** `RUST_HOT_LOOP_THREAD_SCOPE` detecta `std::thread::scope` / `thread::spawn` cuando aparece literalmente dentro de un bucle `for`/`while`, pero no detecta el patrón real de 1 salto donde un bucle caliente invoca a un helper local que ejecuta `std::thread::scope`. Reproductor real en `src/qwen3_tts_talker.rs`: el bucle de `CodePredictor5L` llamaba a `matvec_q4_4t` (que hacía `std::thread::scope`), causando 36,750 spawns de hilos Windows y 12.8 s de overhead de kernel sin ninguna alerta del linter. Mejora propuesta: análisis ligero de 1 salto intra-archivo (bucle que llama a fn local con `thread::scope`/`thread::spawn`) y/o aviso cuando `thread::scope` está dentro de funciones de hot-path (`matvec_*`, `step_*`, `forward_*`) salvo anotación explícita `// @asmlint:allow_thread_scope`.
+
+### [SUG-043] Soportar directiva // @asmlint:allow_libm_oracle para oraculos de verificacion fuera de #[cfg(test)]
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:15 | **Categoría:** `false_positive` | **Regla:** `RUST_NO_LIBM_IN_PROD` | **Contexto:** `LLM-MATE / src/{llm_mate_b1_contract,gpu/vulkano_backend,main}.rs`
+- **Detalle / Propuesta:** Cuando `no_libm = true` está activo en `.asmlint.toml`, `RUST_NO_LIBM_IN_PROD` emite warnings en funciones de verificación matemática en runtime fuera de `#[cfg(test)]` (ej. `verify_lean4_boundary_oracle`, `verify_gpu_exp2_and_setun3`, `bench_silicon_sensors_block_a`) que comparan nuestra implementación sin libm contra `f64::exp()` como oráculo de referencia. Mejora propuesta: soportar una directiva explícita `// @asmlint:allow_libm_oracle` (por línea o sobre la función) para suprimir únicamente referencias de oráculo sin desactivar `no_libm` globalmente.
+
+### [SUG-044] Separar contador S= de E= en cabecera LIN y permitir anotar bounds internos en from_raw_parts
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:15 | **Categoría:** `mcp_cli` | **Regla:** `RUST_FFI_UNCHECKED_SLICE_LEN_MUL` | **Contexto:** `LLM-MATE / src/{cpu_asm,sovereign_absorb_engine,training_b2}.rs + cabecera LIN`
+- **Detalle / Propuesta:** En la nueva cabecera compacta `LINT:FAIL|E=39|W=66|P=138`, los hallazgos de seguridad `LINT:S[...]` (como los 39 `RUST_FFI_UNCHECKED_SLICE_LEN_MUL` en workers internos de thread-pool Rust `from_raw_parts(job.a_addr, m_local * j.k)`) se suman en el contador `E=`, mezclando errores bloqueantes de compilación/silicio con avisos de seguridad. Mejora propuesta: (1) desglosar `S=` por separado en la cabecera (`LINT:FAIL|E=0|S=39|W=66|P=138`); y (2) reconocer validación previa (`assert!`/directiva `// @asmlint:checked_slice_bounds`) para distinguir buffers FFI externos no confiables de slices internos de thread-pool Rust.
+
+### [SUG-045] Falso positivo y duplicados en GetProcAddress de windows-rs (devuelve Option)
+- **Estado:** `PENDIENTE`
+- **Fecha:** 2026-12-25 11:21 | **Categoría:** `false_positive` | **Regla:** `RUST_FFI_WIN32_TRANSMUTE_UNCHECKED` | **Contexto:** `rustyfiles / crates/rf-win/src/bin_silicon.rs (Rust + windows-rs 0.62)`
+- **Detalle / Propuesta:** En crates que usan `windows-rs` (0.5x/0.6x), `windows::Win32::System::LibraryLoader::GetProcAddress` devuelve `Option<unsafe extern "system" fn() -> isize>` (no un raw pointer). El patrón seguro `let open = GetProcAddress(m, s!("NtOpenFile"))?;` ya valida nulidad vía `?` antes del `std::mem::transmute(open)`, pero la regla disparó `[ERROR] RUST_FFI_WIN32_TRANSMUTE_UNCHECKED` y además lo emitió 4 veces duplicado en la misma línea (`bin_silicon.rs:493`). Propuesta: 1) reconocer `?` / `if let Some(...)` / `.ok_or(...)` sobre `GetProcAddress` de `windows-rs` como verificación válida de no-nulidad; 2) deduplicar hallazgos por `(archivo, línea, código_regla)`.
+
+### [SUG-046] Latencia alta y contención/timeout en asmlint_gate sobre archivos individuales en paralelo
+- **Estado:** `PENDIENTE`
+- **Fecha:** 2026-12-25 11:21 | **Categoría:** `mcp_cli` | **Regla:** `asmlint_gate` | **Contexto:** `rustyfiles (3,960 archivos, invocaciones MCP concurrentes)`
+- **Detalle / Propuesta:** Al probar `asmlint_gate` sobre archivos individuales dentro de un monorepo grande (`rustyfiles`, 3,960 archivos), una sola invocación tardó ~52s (`xml_actions.rs`), y al lanzar 3 llamadas en paralelo sobre archivos de ~150-750 líneas una tardó 2m02s (`notif_banner.rs`) y otra expiró en timeout >3m (`banner_snap.rs`), mientras que `asmlint_scan` sobre todo el proyecto tardó 19.77s. Propuesta: cuando `file_path` apunta a un único archivo `.rs` sin `verify_contract_path`, analizar exclusivamente ese archivo sin recorrer el workspace padre y evitar locks bloqueantes globales en llamadas MCP concurrentes.
+
+### [SUG-047] changed_only: true escaneó los 3,960 archivos en ruta con espacios en Windows
+- **Estado:** `PENDIENTE`
+- **Fecha:** 2026-12-25 11:21 | **Categoría:** `mcp_cli` | **Regla:** `--changed` | **Contexto:** `rustyfiles (ruta con espacio: D:\PROYECTOS IA\NEUTRO\rustyfiles)`
+- **Detalle / Propuesta:** En `d:\PROYECTOS IA\NEUTRO\rustyfiles` (repo Git válido con ~30 archivos modificados), llamar `asmlint_scan` con `changed_only: true` reportó `Proyecto Universal (3960 archivos)` y emitió 700 hallazgos incluyendo archivos sin cambios en Git (`addons.rs`, `weather.rs`, `foldersize.rs`, etc.). Propuesta: verificar resolución de raíz Git cuando `file_path` tiene espacios en la ruta (`PROYECTOS IA`) y aplicar estrictamente la intersección con `git status --porcelain` (modificados + untracked), mostrando el conteo real de archivos filtrados en el encabezado del reporte.
+
+### [SUG-048] Eximir mpsc::Sender::send / unbounded_send idiomáticos en AI_SILENT_ERROR_SWALLOW
+- **Estado:** `PENDIENTE`
+- **Fecha:** 2026-12-25 11:21 | **Categoría:** `false_positive` | **Regla:** `AI_SILENT_ERROR_SWALLOW` | **Contexto:** `rustyfiles / crates/rf-win/src/toasts/banner.rs y listener.rs (Rust MPSC)`
+- **Detalle / Propuesta:** La regla marca `let _ = self.tx.send(Msg::Quit);` y `let _ = tx.unbounded_send(ev);` en canales MPSC de Rust (watchers en background, cierres en `Drop`, callbacks de hilos) como descarte silencioso de I/O/persistencia (`banner.rs`, `listener.rs`). En Rust, ignorar `SendError` en un `Sender::send` cuando el receptor ya se cerró al apagar el componente es idiomático y esperado. Propuesta: excluir `Sender::send` / `unbounded_send` / `try_send` (especialmente en `Drop` o hilos de eventos) de `AI_SILENT_ERROR_SWALLOW`, o diferenciarlo de operaciones reales de I/O en disco (`fs::write`, `File::sync_all`, `save`, locks).
+
+### [SUG-049] Presupuesto adaptado para UI declarativa (impl Render / .when()) en GPUI y frameworks similares
+- **Estado:** `PENDIENTE`
+- **Fecha:** 2026-12-25 11:21 | **Categoría:** `false_positive` | **Regla:** `COMPLEXITY_HIGH_CYCLOMATIC` | **Contexto:** `rustyfiles / crates/rf-app/src/dock/notif_banner.rs (Rust + GPUI Render)`
+- **Detalle / Propuesta:** En UI declarativa en Rust (GPUI `impl Render for View`, Iced, Slint), métodos `render()` que construyen árboles de layout con `.child(...).when(cond, |d| ...).hover(...)` exceden fácilmente 18 puntos de complejidad ciclomática y 160 líneas ejecutables sin contener lógica imperativa compleja (`notif_banner.rs::render` dio 20/18 y 166/160 bloqueando `asmlint_gate`). Propuesta: eximir bloques `impl Render` (o builders declarativos `.when(...)`/`.when_some(...)` de UI) con un presupuesto dedicado más amplio, tal como ya se hace para `match` puros de mapeo constante en Rust.
+

@@ -1103,6 +1103,16 @@ fn build_contract_lock_from_files(files: &[PathBuf]) -> ContractLockSnapshot {
 }
 
 fn collect_supported_files(current: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    let cfg = crate::polyglot::config::AsmlintConfig::load_from_ancestors(root);
+    collect_supported_files_with_cfg(current, root, &cfg, out);
+}
+
+fn collect_supported_files_with_cfg(
+    current: &Path,
+    root: &Path,
+    cfg: &crate::polyglot::config::AsmlintConfig,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = fs::read_dir(current) else {
         return;
     };
@@ -1110,6 +1120,9 @@ fn collect_supported_files(current: &Path, root: &Path, out: &mut Vec<PathBuf>) 
     sorted.sort();
 
     for path in sorted {
+        if path != root && cfg.is_excluded(&path, root) {
+            continue;
+        }
         if path.is_dir() {
             let name = path
                 .file_name()
@@ -1133,7 +1146,7 @@ fn collect_supported_files(current: &Path, root: &Path, out: &mut Vec<PathBuf>) 
             {
                 continue;
             }
-            collect_supported_files(&path, root, out);
+            collect_supported_files_with_cfg(&path, root, cfg, out);
         } else if is_supported_extension_or_name(&path) {
             out.push(path);
         }

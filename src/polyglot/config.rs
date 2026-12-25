@@ -19,6 +19,8 @@ pub struct AsmlintConfig {
     pub hot_path_files: Vec<String>,
     /// Rutas/globs declarados como cold-path (suprime advertencias `RUST_HOT_PATH_*`).
     pub cold_path_files: Vec<String>,
+    /// Rutas/globs a excluir del escaneo de directorios (ej. `["OBSOLETOS/**", "_backup*/**"]`).
+    pub exclude_paths: Vec<String>,
 }
 
 impl Default for AsmlintConfig {
@@ -31,11 +33,33 @@ impl Default for AsmlintConfig {
             max_cyclomatic: None,
             hot_path_files: Vec::new(),
             cold_path_files: Vec::new(),
+            exclude_paths: Vec::new(),
         }
     }
 }
 
 impl AsmlintConfig {
+    /// SUG-040: Verifica si `path` (relativo a `root`) coincide con algún patrón en `exclude_paths`.
+    pub fn is_excluded(&self, path: &Path, root: &Path) -> bool {
+        if self.exclude_paths.is_empty() {
+            return false;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        let full_norm = path.to_string_lossy().replace('\\', "/");
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        self.exclude_paths.iter().any(|raw_pat| {
+            let p = raw_pat.replace('\\', "/");
+            let p_trim = p.trim_end_matches('/');
+            let dir_prefix = p_trim.strip_suffix("/**").unwrap_or(p_trim);
+            glob_match(p_trim, &rel_norm)
+                || glob_match(dir_prefix, &rel_norm)
+                || rel_norm.starts_with(&format!("{dir_prefix}/"))
+                || glob_match(&format!("*/{p_trim}"), &full_norm)
+                || (!dir_prefix.contains('/') && glob_match(dir_prefix, name))
+        })
+    }
     /// Verifica si `path` coincide con algún patrón en `cold_path_files` (soporte glob `*`).
     pub fn is_cold_path(&self, path: &Path) -> bool {
         if self.cold_path_files.is_empty() {
@@ -131,6 +155,7 @@ mod tests {
             features_matrix = ["cpu-only", "gpu-vulkan"]
             max_cyclomatic = 15
             cold_path_files = ["src/main.rs", "src/*_loader.rs"]
+            exclude_paths = ["OBSOLETOS/**", "_backup*/**"]
             "#,
         )
         .expect("toml válido");
@@ -142,5 +167,9 @@ mod tests {
         assert!(parsed.is_cold_path(Path::new("/repo/src/main.rs")));
         assert!(parsed.is_cold_path(Path::new(r"D:\repo\src\model_loader.rs")));
         assert!(!parsed.is_cold_path(Path::new("/repo/src/hot_kernel.rs")));
+        assert!(parsed.is_excluded(Path::new("/repo/OBSOLETOS"), Path::new("/repo")));
+        assert!(parsed.is_excluded(Path::new("/repo/OBSOLETOS/usb/cpu_asm.rs"), Path::new("/repo")));
+        assert!(parsed.is_excluded(Path::new("/repo/_backup_old/a.rs"), Path::new("/repo")));
+        assert!(!parsed.is_excluded(Path::new("/repo/src/cpu_asm.rs"), Path::new("/repo")));
     }
 }

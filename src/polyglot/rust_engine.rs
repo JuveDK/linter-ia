@@ -51,6 +51,7 @@ impl RustLinter {
         Self::audit_no_libm_opt_in(path, content, &mut diagnostics);
         Self::audit_win32_com_ffi_lifecycle(path, content, &mut diagnostics);
         Self::audit_unsafe_slice_and_ptr_ub(path, content, &mut diagnostics);
+        Self::audit_indirect_thread_scope_in_loops(path, content, &mut diagnostics);
         diagnostics
     }
 
@@ -2137,11 +2138,77 @@ mod tests_utf8_prefix {
         let diags = RustLinter::lint_silicon_only(Path::new("cli_boot.rs"), src);
         assert!(!diags.iter().any(|d| d.code == "RUST_HOT_PATH_CLONE"));
     }
+
+    #[test]
+    fn sug042_detecta_thread_scope_indirecto_a_un_salto_en_bucle() {
+        let bad = r#"
+        fn worker_helper(data: &[f32]) {
+            std::thread::scope(|s| {
+                s.spawn(|| { let _ = data.len(); });
+            });
+        }
+        fn run_loop(batches: &[Vec<f32>]) {
+            for b in batches {
+                worker_helper(b);
+            }
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("loop_threads.rs"), bad);
+        assert!(diags.iter().any(|d| d.code == "RUST_HOT_LOOP_INDIRECT_THREAD_SCOPE"));
+
+        let allowed = r#"
+        // @asmlint:allow_thread_scope
+        fn worker_helper(data: &[f32]) {
+            std::thread::scope(|s| {
+                s.spawn(|| { let _ = data.len(); });
+            });
+        }
+        fn run_loop(batches: &[Vec<f32>]) {
+            for b in batches {
+                worker_helper(b);
+            }
+        }
+        "#;
+        let ok_diags = RustLinter::lint_silicon_only(Path::new("loop_threads_ok.rs"), allowed);
+        assert!(!ok_diags.iter().any(|d| d.code == "RUST_HOT_LOOP_INDIRECT_THREAD_SCOPE"));
+    }
+
+    #[test]
+    fn sug043_allow_libm_oracle_suprime_en_linea_y_funcion() {
+        let src = r#"// @asmlint:no_libm
+// @asmlint:allow_libm_oracle
+fn verify_oracle(x: f64) -> f64 {
+    x.exp()
+}
+fn prod_inline(x: f64) -> f64 {
+    let a = x.cos(); // @asmlint:allow_libm_oracle
+    let b = x.sin();
+    a + b
+}
+"#;
+        let diags = RustLinter::lint_silicon_only(Path::new("oracle.rs"), src);
+        assert!(!diags.iter().any(|d| d.code == "RUST_NO_LIBM_IN_PROD" && d.line == 4));
+        assert!(!diags.iter().any(|d| d.code == "RUST_NO_LIBM_IN_PROD" && d.line == 7));
+        assert!(diags.iter().any(|d| d.code == "RUST_NO_LIBM_IN_PROD" && d.line == 8));
+    }
+
+    #[test]
+    fn sug044_checked_slice_bounds_y_assert_suprimen_aviso() {
+        let src = r#"
+        fn internal_pool(ptr: *const f32, m: usize, k: usize) -> &[f32] {
+            // @asmlint:checked_slice_bounds
+            // SAFETY: bounds validados por el pool interno
+            unsafe { std::slice::from_raw_parts(ptr, m * k) }
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("pool.rs"), src);
+        assert!(!diags.iter().any(|d| d.code == "RUST_FFI_UNCHECKED_SLICE_LEN_MUL"));
+    }
 }
 
 #[allow(clippy::items_after_test_module)]
 impl RustLinter {
-    /// SUG-028: Regla opt-in `RUST_NO_LIBM_IN_PROD` (activada por `.asmlint.toml` `no_libm = true` o `// @asmlint:no_libm`).
+    /// SUG-028 & SUG-043: Regla opt-in `RUST_NO_LIBM_IN_PROD` con soporte `// @asmlint:allow_libm_oracle` (por línea o función).
     fn audit_no_libm_opt_in(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
         let has_directive = content.lines().take(20).any(|l| l.contains("@asmlint:no_libm"));
         let enabled = has_directive || crate::polyglot::config::AsmlintConfig::load_from_ancestors(path).no_libm;
@@ -2155,13 +2222,43 @@ impl RustLinter {
         ];
 
         let mut in_cfg_test = false;
+        let mut pending_oracle_fn = false;
+        let mut oracle_fn_depth: Option<usize> = None;
+        let mut brace_depth: usize = 0;
+
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("#[cfg(test)]") {
                 in_cfg_test = true;
                 continue;
             }
-            if in_cfg_test || trimmed.starts_with("//") {
+            let has_inline_oracle = line.contains("@asmlint:allow_libm_oracle");
+            if trimmed.starts_with("//") {
+                if has_inline_oracle {
+                    pending_oracle_fn = true;
+                }
+                continue;
+            }
+            for ch in line.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                    if pending_oracle_fn && oracle_fn_depth.is_none() {
+                        oracle_fn_depth = Some(brace_depth);
+                        pending_oracle_fn = false;
+                    }
+                } else if ch == '}' {
+                    if let Some(od) = oracle_fn_depth
+                        && brace_depth <= od
+                    {
+                        oracle_fn_depth = None;
+                    }
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+            }
+            if pending_oracle_fn && !trimmed.contains("fn ") && !trimmed.starts_with("#[") {
+                pending_oracle_fn = false;
+            }
+            if in_cfg_test || oracle_fn_depth.is_some() || has_inline_oracle {
                 continue;
             }
             for pat in LIBM_CALLS {
@@ -2325,7 +2422,7 @@ impl RustLinter {
         for (idx, line) in clean_lines.iter().enumerate() {
             let line_num = (idx + 1) as u32;
             Self::check_unaligned_byte_ptr_cast(path, &clean_lines, &orig_lines, idx, line, line_num, diags);
-            Self::check_unchecked_slice_len_mul(path, &clean_lines, idx, line, line_num, diags);
+            Self::check_unchecked_slice_len_mul(path, &clean_lines, &orig_lines, idx, line, line_num, diags);
         }
     }
 
@@ -2384,6 +2481,7 @@ impl RustLinter {
     fn check_unchecked_slice_len_mul(
         path: &Path,
         clean_lines: &[String],
+        orig_lines: &[&str],
         idx: usize,
         line: &str,
         line_num: u32,
@@ -2414,7 +2512,16 @@ impl RustLinter {
         let prev_start = idx.saturating_sub(8);
         let has_checked = clean_lines[prev_start..=idx]
             .iter()
-            .any(|l| l.contains("checked_mul") || l.contains("isize::MAX"));
+            .any(|l| {
+                l.contains("checked_mul")
+                    || l.contains("isize::MAX")
+                    || l.contains("assert!(")
+                    || l.contains("debug_assert!(")
+                    || l.contains("assert_eq!(")
+            })
+            || orig_lines[prev_start..=idx.min(orig_lines.len().saturating_sub(1))]
+                .iter()
+                .any(|l| l.contains("@asmlint:checked_slice_bounds"));
         if !has_checked {
             diags.push(
                 UnifiedDiagnostic::new(
@@ -2426,10 +2533,188 @@ impl RustLinter {
                     "Longitud de `slice::from_raw_parts(_mut)` calculada con multiplicación `*` sin `checked_mul` ni validación contra `isize::MAX` (riesgo de overflow/UB).",
                     DiagnosticSeverity::Security,
                 )
-                .with_suggestion("Calcule la longitud previamente con `a.checked_mul(b)` y valide que el tamaño en bytes no supere `isize::MAX as usize`."),
+                .with_suggestion("Calcule la longitud previamente con `a.checked_mul(b)` y valide que el tamaño en bytes no supere `isize::MAX as usize`, o anote `// @asmlint:checked_slice_bounds` para buffers internos ya validados."),
             );
         }
     }
+
+    /// SUG-042: Análisis genérico intra-archivo de 1 salto para detectar llamadas desde bucles
+    /// a funciones locales que invocan `thread::scope` o `thread::spawn`.
+    fn audit_indirect_thread_scope_in_loops(
+        path: &Path,
+        content: &str,
+        diags: &mut Vec<UnifiedDiagnostic>,
+    ) {
+        let is_cold_file = content.lines().take(20).any(|l| l.contains("@asmlint:cold_path"))
+            || crate::polyglot::config::AsmlintConfig::load_from_ancestors(path).is_cold_path(path);
+        if is_cold_file {
+            return;
+        }
+        let orig_lines: Vec<&str> = content.lines().collect();
+        let clean_lines = Self::sanitize_rust_lines(content);
+        let spawners = Self::collect_thread_spawning_fns(&clean_lines, &orig_lines);
+        if spawners.is_empty() {
+            return;
+        }
+
+        let mut loop_stack: Vec<usize> = Vec::new();
+        let mut depth: usize = 0;
+        let mut pending_loop = false;
+        let mut in_cfg_test = false;
+
+        for (idx, line) in clean_lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.contains("#[cfg(test)]") {
+                in_cfg_test = true;
+            }
+            if trimmed.starts_with("for ")
+                || trimmed.starts_with("while ")
+                || trimmed.starts_with("loop ")
+                || trimmed.starts_with("loop{")
+            {
+                pending_loop = true;
+            }
+            update_loop_depth(line, &mut depth, &mut pending_loop, &mut loop_stack);
+            if in_cfg_test || loop_stack.is_empty() {
+                continue;
+            }
+            if orig_lines.get(idx).is_some_and(|l| l.contains("@asmlint:allow_thread_scope")) {
+                continue;
+            }
+            if let Some(callee) = spawners.iter().find(|name| line_calls_ident(trimmed, name)) {
+                diags.push(
+                    UnifiedDiagnostic::new(
+                        "rust",
+                        "RUST_HOT_LOOP_INDIRECT_THREAD_SCOPE",
+                        path,
+                        (idx + 1) as u32,
+                        1,
+                        format!(
+                            "Llamada dentro de bucle a `{callee}(...)`, que crea hilos (`thread::scope`/`thread::spawn`): overhead de kernel por iteración (1 salto)."
+                        ),
+                        DiagnosticSeverity::Performance,
+                    )
+                    .with_suggestion("Reutilice un thread-pool persistente fuera del bucle o anote `// @asmlint:allow_thread_scope` si es intencional."),
+                );
+            }
+        }
+    }
+
+    fn collect_thread_spawning_fns(clean_lines: &[String], orig_lines: &[&str]) -> Vec<String> {
+        let mut result: Vec<String> = Vec::new();
+        let mut cur_fn: Option<(String, usize, bool, bool)> = None;
+        let mut depth: usize = 0;
+        let mut in_cfg_test = false;
+
+        for (idx, line) in clean_lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.contains("#[cfg(test)]") {
+                in_cfg_test = true;
+            }
+            if !in_cfg_test && cur_fn.is_none()
+                && let Some(name) = extract_rust_fn_name(trimmed)
+            {
+                let prev_start = idx.saturating_sub(3);
+                let allowed = orig_lines[prev_start..=idx.min(orig_lines.len().saturating_sub(1))]
+                    .iter()
+                    .any(|l| l.contains("@asmlint:allow_thread_scope"));
+                cur_fn = Some((name, depth, false, allowed));
+            }
+            if let Some((_, _, ref mut spawns, ref mut allowed)) = cur_fn {
+                if orig_lines.get(idx).is_some_and(|l| l.contains("@asmlint:allow_thread_scope")) {
+                    *allowed = true;
+                }
+                if Self::contains_thread_spawn_in_loop(trimmed) {
+                    *spawns = true;
+                }
+            }
+            for ch in line.chars() {
+                if ch == '{' {
+                    depth += 1;
+                } else if ch == '}' {
+                    depth = depth.saturating_sub(1);
+                    if let Some((name, fn_depth, spawns, allowed)) = &cur_fn
+                        && depth <= *fn_depth
+                    {
+                        if *spawns && !*allowed && !result.iter().any(|n| n == name) {
+                            result.push(name.clone());
+                        }
+                        cur_fn = None;
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+fn update_loop_depth(
+    line: &str,
+    depth: &mut usize,
+    pending_loop: &mut bool,
+    loop_stack: &mut Vec<usize>,
+) {
+    for ch in line.chars() {
+        if ch == '{' {
+            *depth += 1;
+            if *pending_loop {
+                loop_stack.push(*depth);
+                *pending_loop = false;
+            }
+        } else if ch == '}' {
+            if let Some(&ld) = loop_stack.last()
+                && *depth <= ld
+            {
+                loop_stack.pop();
+            }
+            *depth = depth.saturating_sub(1);
+        }
+    }
+}
+
+fn extract_rust_fn_name(trimmed: &str) -> Option<String> {
+    let pos = trimmed.find("fn ")?;
+    if pos > 0 {
+        let prev = trimmed.as_bytes()[pos - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let after = &trimmed[pos + 3..];
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.len() < 2 {
+        return None;
+    }
+    let rest = after[name.len()..].trim_start();
+    if rest.starts_with('(') || rest.starts_with('<') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn line_calls_ident(line: &str, ident: &str) -> bool {
+    let bytes = line.as_bytes();
+    let ilen = ident.len();
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find(ident) {
+        let abs = pos + rel;
+        let left_ok = abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let right = abs + ilen;
+        let rest = line.get(right..).unwrap_or("").trim_start();
+        if left_ok && (rest.starts_with('(') || rest.starts_with("::<")) {
+            // Excluir la propia definición `fn ident(`
+            let before = line[..abs].trim_end();
+            if !before.ends_with("fn") {
+                return true;
+            }
+        }
+        pos = abs + ilen;
+    }
+    false
 }
 
 fn extract_second_call_arg(after_open_paren: &str) -> Option<&str> {
