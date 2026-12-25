@@ -304,6 +304,131 @@ pub fn normalize_path_for_match(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// SUG-038: Parsea los rangos `@@ -a,b +c,d @@` de `git diff -U0` y devuelve
+/// mapa `ruta_normalizada -> Vec<(linea_inicio, linea_fin)>` (1-based inclusivo).
+pub fn parse_git_diff_hunks(repo_root: &Path, diff_stdout: &str) -> HashMap<PathBuf, Vec<(u32, u32)>> {
+    let mut hunks: HashMap<PathBuf, Vec<(u32, u32)>> = HashMap::new();
+    let mut current_file: Option<PathBuf> = None;
+
+    for line in diff_stdout.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let rel = rest.trim().trim_matches('"');
+            let abs = normalize_path_for_match(&repo_root.join(rel));
+            hunks.entry(abs.clone()).or_default();
+            current_file = Some(abs);
+            continue;
+        }
+        if line.starts_with("+++ /dev/null") {
+            current_file = None;
+            continue;
+        }
+        if line.starts_with("@@ ")
+            && let Some(ref file) = current_file
+            && let Some(plus_pos) = line.find(" +")
+        {
+            let after_plus = &line[plus_pos + 2..];
+            let token = after_plus
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            let (start, count) = if let Some((s, c)) = token.split_once(',') {
+                (s.parse::<u32>().unwrap_or(0), c.parse::<u32>().unwrap_or(0))
+            } else {
+                (token.parse::<u32>().unwrap_or(0), 1)
+            };
+            if start > 0 && count > 0
+                && let Some(ranges) = hunks.get_mut(file)
+            {
+                let end = start.saturating_add(count - 1);
+                ranges.push((start, end));
+            }
+        }
+    }
+
+    hunks
+}
+
+/// SUG-038: Obtiene las líneas modificadas (staged + unstaged + archivos nuevos) vía `git diff -U0`.
+pub fn collect_git_changed_hunks(target_path: &Path) -> Result<HashMap<PathBuf, Vec<(u32, u32)>>, String> {
+    let query_dir = if target_path.is_file() {
+        target_path.parent().unwrap_or(target_path)
+    } else {
+        target_path
+    };
+
+    let top_out = Command::new("git")
+        .arg("-C")
+        .arg(query_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar git: {}", e))?;
+
+    if !top_out.status.success() {
+        return Err("El directorio objetivo no pertenece a un repositorio Git.".to_string());
+    }
+
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let mut hunks: HashMap<PathBuf, Vec<(u32, u32)>> = HashMap::new();
+
+    let diff_head = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["diff", "-U0", "--no-color", "HEAD"])
+        .output()
+        .map_err(|e| format!("Error ejecutando `git diff`: {}", e))?;
+
+    if diff_head.status.success() {
+        let parsed = parse_git_diff_hunks(&repo_root, &String::from_utf8_lossy(&diff_head.stdout));
+        for (k, v) in parsed {
+            hunks.entry(k).or_default().extend(v);
+        }
+    } else {
+        for extra in [&["diff", "-U0", "--no-color"][..], &["diff", "--cached", "-U0", "--no-color"][..]] {
+            if let Ok(out) = Command::new("git").arg("-C").arg(&repo_root).args(extra).output()
+                && out.status.success()
+            {
+                let parsed = parse_git_diff_hunks(&repo_root, &String::from_utf8_lossy(&out.stdout));
+                for (k, v) in parsed {
+                    hunks.entry(k).or_default().extend(v);
+                }
+            }
+        }
+    }
+
+    // Incluir archivos untracked (`?? `) como rango completo (1..=u32::MAX)
+    if let Ok(st_out) = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["status", "--porcelain", "-uall"])
+        .output()
+        && st_out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&st_out.stdout);
+        for line in stdout.lines() {
+            if let Some(raw_rel) = line.strip_prefix("?? ") {
+                let rel = raw_rel.trim().trim_matches('"');
+                let abs = normalize_path_for_match(&repo_root.join(rel));
+                hunks.entry(abs).or_default().push((1, u32::MAX));
+            }
+        }
+    }
+
+    Ok(hunks)
+}
+
+/// Verifica si `(file, line)` cae dentro de alguno de los hunks modificados en Git.
+pub fn line_in_changed_hunks(
+    hunks: &HashMap<PathBuf, Vec<(u32, u32)>>,
+    file: &Path,
+    line: u32,
+) -> bool {
+    let norm = normalize_path_for_match(file);
+    let Some(ranges) = hunks.get(&norm) else {
+        return false;
+    };
+    ranges.iter().any(|&(s, e)| line >= s && line <= e)
+}
+
 fn build_baseline_entry(
     base_dir: &Path,
     d: &UnifiedDiagnostic,
@@ -344,4 +469,33 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod changed_hunks_tests {
+    use super::*;
+
+    #[test]
+    fn parsea_hunks_de_git_diff_u0() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,0 +11,3 @@ fn foo()
++line11
++line12
++line13
+@@ -40 +43 @@ fn bar()
++line43
+@@ -50,2 +52,0 @@ fn baz()
+";
+        let root = Path::new("/tmp/demo_repo");
+        let hunks = parse_git_diff_hunks(root, diff);
+        let file = root.join("src/lib.rs");
+        assert!(line_in_changed_hunks(&hunks, &file, 11));
+        assert!(line_in_changed_hunks(&hunks, &file, 13));
+        assert!(!line_in_changed_hunks(&hunks, &file, 14));
+        assert!(line_in_changed_hunks(&hunks, &file, 43));
+        assert!(!line_in_changed_hunks(&hunks, &file, 52));
+    }
 }

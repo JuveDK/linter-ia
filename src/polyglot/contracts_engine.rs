@@ -427,7 +427,13 @@ pub fn extract_rust_routes(path: &Path, content: &str) -> (Vec<DeclaredApiRoute>
     if content.contains("Access-Control-Allow-Origin") || content.contains("CorsLayer") {
         uses_cors = true;
     }
-    if content.contains("\"OPTIONS\"") || content.contains("Method::OPTIONS") {
+    if content.contains("\"OPTIONS\"")
+        || content.contains("\"OPTIONS ")
+        || content.contains("b\"OPTIONS")
+        || content.contains("Method::OPTIONS")
+        || content.contains("starts_with(\"OPTIONS")
+        || content.contains("starts_with(b\"OPTIONS")
+    {
         handles_options = true;
     }
 
@@ -567,7 +573,9 @@ pub fn extract_rust_routes(path: &Path, content: &str) -> (Vec<DeclaredApiRoute>
 /// Extrae rutas HTTP declaradas en servidores Go (net/http, Gin, Fiber, Echo, Chi).
 pub fn extract_go_routes(path: &Path, content: &str) -> (Vec<DeclaredApiRoute>, bool, bool) {
     let mut routes = Vec::new();
-    let handles_options = content.contains("\"OPTIONS\"") || content.contains("http.MethodOptions");
+    let handles_options = content.contains("\"OPTIONS\"")
+        || content.contains("\"OPTIONS ")
+        || content.contains("http.MethodOptions");
     let uses_cors = content.contains("Access-Control-Allow-Origin");
 
     for (idx, line) in content.lines().enumerate() {
@@ -662,6 +670,10 @@ fn cross_check_api_contracts(
         let norm_call = clean_route_tail(&call.raw_path);
         // Solo verificar endpoints que parezcan de backend API o locales si no son archivos estáticos
         if is_static_file_url(&norm_call) {
+            continue;
+        }
+        // SUG-037: si el servidor tiene manejador global de preflight OPTIONS, satisfacer llamadas OPTIONS
+        if call.method.eq_ignore_ascii_case("OPTIONS") && backend_handles_options {
             continue;
         }
         if matches!(call.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH") {
@@ -1297,5 +1309,50 @@ fn extract_html_attr_ci(tag_src: &str, attr_name: &str) -> Option<String> {
         rest.split('\'').next().map(|s| s.to_string())
     } else {
         val_tail.split_whitespace().next().map(|s| s.trim_end_matches('>').to_string())
+    }
+}
+
+#[cfg(test)]
+mod options_global_tests {
+    use super::*;
+
+    #[test]
+    fn sug037_reconoce_options_global_en_rust_raw_http() {
+        let raw_server = r#"
+        fn handle_client(req: &str) {
+            let cors = "Access-Control-Allow-Origin: *";
+            if req.starts_with("OPTIONS ") {
+                send_204();
+                return;
+            }
+            if req.starts_with("POST /api/chat") {
+                handle_chat();
+            }
+        }
+        "#;
+        let (routes, handles_options, uses_cors) =
+            extract_rust_routes(Path::new("src/web_server.rs"), raw_server);
+        assert!(uses_cors);
+        assert!(handles_options);
+
+        let calls = vec![
+            ApiCallSite {
+                file: PathBuf::from("harness.html"),
+                line: 10,
+                col: 1,
+                method: "POST".to_string(),
+                raw_path: "/api/chat".to_string(),
+            },
+            ApiCallSite {
+                file: PathBuf::from("harness.html"),
+                line: 12,
+                col: 1,
+                method: "OPTIONS".to_string(),
+                raw_path: "/api/chat".to_string(),
+            },
+        ];
+        let mut diags = Vec::new();
+        cross_check_api_contracts(&calls, &routes, uses_cors, handles_options, &mut diags);
+        assert!(diags.is_empty(), "No debe emitir falsos positivos con OPTIONS global: {:?}", diags);
     }
 }

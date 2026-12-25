@@ -50,11 +50,14 @@ impl RustLinter {
         Self::audit_windows_subsystem_and_handlers(path, content, &mut diagnostics);
         Self::audit_no_libm_opt_in(path, content, &mut diagnostics);
         Self::audit_win32_com_ffi_lifecycle(path, content, &mut diagnostics);
+        Self::audit_unsafe_slice_and_ptr_ub(path, content, &mut diagnostics);
         diagnostics
     }
 
     /// Rastrea patrones de silicio y concurrencia en Rust
     fn audit_silicon_patterns(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
+        let is_cold_file = content.lines().take(20).any(|l| l.contains("@asmlint:cold_path"))
+            || crate::polyglot::config::AsmlintConfig::load_from_ancestors(path).is_cold_path(path);
         let orig_lines: Vec<&str> = content.lines().collect();
         let clean_lines = Self::sanitize_rust_lines(content);
 
@@ -67,7 +70,6 @@ impl RustLinter {
         for (idx, clean_line) in clean_lines.iter().enumerate() {
             let line_num = (idx + 1) as u32;
             let trimmed = clean_line.trim();
-            let orig_trimmed = orig_lines.get(idx).map(|s| s.trim()).unwrap_or("");
 
             if trimmed.contains("#[cfg(test)]") || trimmed.contains("#[test]") {
                 pending_test_attr = true;
@@ -121,7 +123,7 @@ impl RustLinter {
             let in_test = test_scope_depth.is_some();
 
             // Regla: .clone() innecesario dentro de bucle caliente
-            if in_loop && trimmed.contains(".clone()") {
+            if in_loop && !is_cold_file && trimmed.contains(".clone()") {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_PATH_CLONE",
@@ -134,7 +136,7 @@ impl RustLinter {
             }
 
             // Regla: String::from o to_string dentro de bucle caliente
-            if in_loop && (trimmed.contains(".to_string()") || trimmed.contains("String::from(")) {
+            if in_loop && !is_cold_file && (trimmed.contains(".to_string()") || trimmed.contains("String::from(")) {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_PATH_HEAP_ALLOC",
@@ -147,7 +149,7 @@ impl RustLinter {
             }
 
             // Regla (SUG-003): thread::scope o thread::spawn dentro de bucle caliente
-            if in_loop && !in_test && Self::contains_thread_spawn_in_loop(trimmed) {
+            if in_loop && !in_test && !is_cold_file && Self::contains_thread_spawn_in_loop(trimmed) {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_LOOP_THREAD_SCOPE",
@@ -160,7 +162,7 @@ impl RustLinter {
             }
 
             // Regla: Bloque unsafe sin documentación de invariantes de seguridad
-            if orig_trimmed.starts_with("unsafe {") || orig_trimmed.starts_with("unsafe fn") {
+            if trimmed.starts_with("unsafe {") || trimmed.starts_with("unsafe fn") {
                 let mut has_safety_doc = false;
                 if idx > 0 {
                     for prev_idx in (0..idx).rev().take(3) {
@@ -623,6 +625,32 @@ impl RustLinter {
         for block in blocks {
             let (extracted_lines, is_att_syntax) =
                 Self::extract_inline_asm_templates(content, block.body_start, block.body_end);
+
+            // SUG-033: vzeroupper manual dentro de asm!(...) sin clobbers ymm6..ymm15 corrompe AVX2 bajo -C target-cpu=native
+            let raw_body = content.get(block.body_start..block.body_end).unwrap_or("");
+            let raw_body_lower = raw_body.to_ascii_lowercase();
+            let declares_high_ymm_clobbers = raw_body_lower.contains("clobber_abi")
+                || (6..=15).all(|n| raw_body_lower.contains(&format!("\"ymm{n}\"")));
+            if !declares_high_ymm_clobbers {
+                for item in &extracted_lines {
+                    let code_part = item.text.split(';').next().unwrap_or("").to_ascii_lowercase();
+                    if code_part.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|tok| tok == "vzeroupper") {
+                        diags.push(
+                            UnifiedDiagnostic::new(
+                                "rust",
+                                "RUST_INLINE_ASM_MANUAL_VZEROUPPER_CLOBBER",
+                                path,
+                                item.rust_line,
+                                1,
+                                "`vzeroupper` manual dentro de `asm!()` sin declarar clobbers explícitos de `ymm6..ymm15`: corrompe registros AVX2 vivos bajo `-C target-cpu=native`.",
+                                DiagnosticSeverity::Error,
+                            )
+                            .with_suggestion("Elimine `vzeroupper` del bloque `asm!()` para que LLVM gestione la transición AVX↔SSE en fronteras ABI, o muévalo a `global_asm!`."),
+                        );
+                        break;
+                    }
+                }
+            }
 
             if is_att_syntax || extracted_lines.is_empty() {
                 continue;
@@ -2036,6 +2064,79 @@ mod tests_utf8_prefix {
         assert!(diags.iter().any(|d| d.code == "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED"));
         assert!(diags.iter().any(|d| d.code == "RUST_FFI_WIN32_HANDLE_LEAK"));
     }
+
+    #[test]
+    fn sug033_detecta_vzeroupper_manual_en_asm_sin_clobbers() {
+        let bad = r#"
+        unsafe fn dot() {
+            core::arch::asm!(
+                "vfmadd231ps ymm0, ymm1, ymm2",
+                "vzeroupper",
+                out("ymm0") _,
+            );
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("avx.rs"), bad);
+        assert!(diags.iter().any(|d| d.code == "RUST_INLINE_ASM_MANUAL_VZEROUPPER_CLOBBER"));
+
+        let ok = r#"
+        unsafe fn dot_ok() {
+            core::arch::asm!(
+                "vfmadd231ps ymm0, ymm1, ymm2",
+                "vzeroupper",
+                clobber_abi("C"),
+            );
+        }
+        "#;
+        let ok_diags = RustLinter::lint_silicon_only(Path::new("avx_ok.rs"), ok);
+        assert!(!ok_diags.iter().any(|d| d.code == "RUST_INLINE_ASM_MANUAL_VZEROUPPER_CLOBBER"));
+    }
+
+    #[test]
+    fn sug034_y_sug036_detectan_unaligned_ptr_cast_y_unchecked_len_mul() {
+        let bad = r#"
+        unsafe fn parse(bytes: &[u8], frames: u32, channels: usize) -> &[f32] {
+            std::slice::from_raw_parts(bytes.as_ptr() as *const f32, (frames as usize) * channels)
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("ffi_buf.rs"), bad);
+        assert!(diags.iter().any(|d| d.code == "RUST_UNALIGNED_PTR_CAST_UB"));
+        assert!(diags.iter().any(|d| d.code == "RUST_FFI_UNCHECKED_SLICE_LEN_MUL"));
+
+        let safe = r#"
+        unsafe fn parse_ok(bytes: &[u8], frames: u32, channels: usize) -> Option<&[f32]> {
+            let ptr = bytes.as_ptr() as *const f32;
+            if !ptr.is_aligned() { return None; }
+            let total = (frames as usize).checked_mul(channels)?;
+            Some(std::slice::from_raw_parts(ptr, total))
+        }
+        "#;
+        let safe_diags = RustLinter::lint_silicon_only(Path::new("ffi_ok.rs"), safe);
+        assert!(!safe_diags.iter().any(|d| d.code == "RUST_UNALIGNED_PTR_CAST_UB"));
+        assert!(!safe_diags.iter().any(|d| d.code == "RUST_FFI_UNCHECKED_SLICE_LEN_MUL"));
+    }
+
+    #[test]
+    fn sug035_detecta_fuga_parcial_com_en_retornos_tempranos() {
+        let bad = r#"
+        unsafe fn init_audio() -> Result<(), i32> {
+            let hr = CoCreateInstance(a, b, c, d, &mut enum_ptr);
+            if hr < 0 { return Err(hr); }
+            let hr2 = GetDefaultAudioEndpoint(enum_ptr, &mut dev_ptr);
+            if hr2 < 0 { return Err(hr2); }
+            Ok(())
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("wasapi.rs"), bad);
+        assert!(diags.iter().any(|d| d.code == "RUST_COM_ARRAY_PARTIAL_RELEASE_LEAK"));
+    }
+
+    #[test]
+    fn sug039_cold_path_suprime_hot_path_warnings() {
+        let src = "// @asmlint:cold_path\nfn cli_boot(items: &[String]) {\n    for x in items {\n        let _ = x.clone();\n    }\n}\n";
+        let diags = RustLinter::lint_silicon_only(Path::new("cli_boot.rs"), src);
+        assert!(!diags.iter().any(|d| d.code == "RUST_HOT_PATH_CLONE"));
+    }
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -2135,5 +2236,222 @@ impl RustLinter {
                 }
             }
         }
+
+        // SUG-035: Detectar fugas parciales de referencias COM en retornos tempranos sin wrapper RAII Drop
+        let has_raii_com = content.contains("impl Drop")
+            || content.contains("ComGuard")
+            || content.contains("ComPtr")
+            || content.contains("ReleaseGuard")
+            || content.contains("release_all");
+        if !has_raii_com {
+            const COM_ACQUIRES: &[&str] = &[
+                "CoCreateInstance(",
+                "GetDefaultAudioEndpoint(",
+                ".Activate(",
+                ".GetService(",
+                ".QueryInterface(",
+            ];
+            let mut fn_start: Option<usize> = None;
+            let mut fn_depth: usize = 0;
+            let mut brace_depth: usize = 0;
+            let mut acquire_lines: Vec<usize> = Vec::new();
+            let mut has_early_return = false;
+
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if fn_start.is_none() && (trimmed.contains("fn ") && trimmed.contains('(')) {
+                    fn_start = Some(idx);
+                    fn_depth = brace_depth;
+                    acquire_lines.clear();
+                    has_early_return = false;
+                }
+                if fn_start.is_some() {
+                    if COM_ACQUIRES.iter().any(|pat| line.contains(pat)) {
+                        acquire_lines.push(idx + 1);
+                    } else if !acquire_lines.is_empty()
+                        && (trimmed.contains("return Err(")
+                            || trimmed.contains("return None")
+                            || trimmed.contains("return false")
+                            || trimmed.contains("return 0")
+                            || trimmed.contains("?;"))
+                    {
+                        has_early_return = true;
+                    }
+                }
+                for ch in line.chars() {
+                    match ch {
+                        '{' => brace_depth += 1,
+                        '}' => {
+                            brace_depth = brace_depth.saturating_sub(1);
+                            if let Some(start_idx) = fn_start
+                                && brace_depth <= fn_depth
+                            {
+                                if acquire_lines.len() >= 2 && has_early_return {
+                                    diags.push(
+                                        UnifiedDiagnostic::new(
+                                            "rust",
+                                            "RUST_COM_ARRAY_PARTIAL_RELEASE_LEAK",
+                                            path,
+                                            (start_idx + 1) as u32,
+                                            1,
+                                            format!(
+                                                "Función adquiere {} interfaces COM con retornos tempranos sin wrapper RAII `Drop`: riesgo de fuga parcial de referencias en rutas de error.",
+                                                acquire_lines.len()
+                                            ),
+                                            DiagnosticSeverity::Warning,
+                                        )
+                                        .with_suggestion("Envuelva cada puntero COM en un struct RAII con `impl Drop` que invoque `Release()`, o use un guard de limpieza garantizada."),
+                                    );
+                                }
+                                fn_start = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
+
+    /// SUG-034 & SUG-036: Detecta casts de bytes a punteros alineados sin guardia de alineación (UB)
+    /// y multiplicaciones sin `checked_mul` en longitudes de `slice::from_raw_parts(_mut)`.
+    fn audit_unsafe_slice_and_ptr_ub(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
+        let orig_lines: Vec<&str> = content.lines().collect();
+        let clean_lines = Self::sanitize_rust_lines(content);
+
+        for (idx, line) in clean_lines.iter().enumerate() {
+            let line_num = (idx + 1) as u32;
+            Self::check_unaligned_byte_ptr_cast(path, &clean_lines, &orig_lines, idx, line, line_num, diags);
+            Self::check_unchecked_slice_len_mul(path, &clean_lines, idx, line, line_num, diags);
+        }
+    }
+
+    fn check_unaligned_byte_ptr_cast(
+        path: &Path,
+        clean_lines: &[String],
+        orig_lines: &[&str],
+        idx: usize,
+        line: &str,
+        line_num: u32,
+        diags: &mut Vec<UnifiedDiagnostic>,
+    ) {
+        const ALIGNED_PTR_CASTS: &[&str] = &[
+            "as *const f32", "as *mut f32", "as *const f64", "as *mut f64",
+            "as *const u16", "as *mut u16", "as *const i16", "as *mut i16",
+            "as *const u32", "as *mut u32", "as *const i32", "as *mut i32",
+            "as *const u64", "as *mut u64", "as *const i64", "as *mut i64",
+            "as *const u128", "as *mut u128", "as *const i128", "as *mut i128",
+            "as *const usize", "as *mut usize", "as *const isize", "as *mut isize",
+        ];
+        const ALIGN_GUARDS: &[&str] = &[
+            "align_of", "is_aligned", "align_to", "bytemuck", "read_unaligned",
+            "% 2", "% 4", "% 8", "& 3", "& 7",
+        ];
+
+        let has_byte_ptr_cast = (line.contains(".as_ptr()") || line.contains(".as_mut_ptr()"))
+            && ALIGNED_PTR_CASTS.iter().any(|c| line.contains(c));
+        if !has_byte_ptr_cast {
+            return;
+        }
+
+        let win_start = idx.saturating_sub(10);
+        let win_end = (idx + 10).min(clean_lines.len());
+        let has_guard = clean_lines[win_start..win_end]
+            .iter()
+            .any(|l| ALIGN_GUARDS.iter().any(|g| l.contains(g)))
+            || orig_lines[win_start..win_end.min(orig_lines.len())]
+                .iter()
+                .any(|l| l.contains("@asmlint:aligned_ptr"));
+        if !has_guard {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_UNALIGNED_PTR_CAST_UB",
+                    path,
+                    line_num,
+                    1,
+                    "Cast de puntero de bytes (`.as_ptr()`/`.as_mut_ptr()`) a tipo de mayor alineación sin comprobar alineación (Undefined Behavior en Rust).",
+                    DiagnosticSeverity::Security,
+                )
+                .with_suggestion("Verifique `(ptr as usize) % align_of::<T>() == 0` / `ptr.is_aligned()`, o use `ptr::read_unaligned`, `from_le_bytes` o `bytemuck::try_cast_slice`."),
+            );
+        }
+    }
+
+    fn check_unchecked_slice_len_mul(
+        path: &Path,
+        clean_lines: &[String],
+        idx: usize,
+        line: &str,
+        line_num: u32,
+        diags: &mut Vec<UnifiedDiagnostic>,
+    ) {
+        let call_pos = line
+            .find("from_raw_parts_mut(")
+            .map(|p| p + "from_raw_parts_mut(".len())
+            .or_else(|| line.find("from_raw_parts(").map(|p| p + "from_raw_parts(".len()));
+        let Some(arg_start) = call_pos else {
+            return;
+        };
+
+        let joined = clean_lines[idx..(idx + 3).min(clean_lines.len())].join(" ");
+        let Some(after) = joined.get(arg_start..) else {
+            return;
+        };
+        let Some(len_expr) = extract_second_call_arg(after) else {
+            return;
+        };
+        if !len_expr.contains('*')
+            || len_expr.contains("checked_mul")
+            || len_expr.contains("saturating_mul")
+        {
+            return;
+        }
+
+        let prev_start = idx.saturating_sub(8);
+        let has_checked = clean_lines[prev_start..=idx]
+            .iter()
+            .any(|l| l.contains("checked_mul") || l.contains("isize::MAX"));
+        if !has_checked {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_FFI_UNCHECKED_SLICE_LEN_MUL",
+                    path,
+                    line_num,
+                    1,
+                    "Longitud de `slice::from_raw_parts(_mut)` calculada con multiplicación `*` sin `checked_mul` ni validación contra `isize::MAX` (riesgo de overflow/UB).",
+                    DiagnosticSeverity::Security,
+                )
+                .with_suggestion("Calcule la longitud previamente con `a.checked_mul(b)` y valide que el tamaño en bytes no supere `isize::MAX as usize`."),
+            );
+        }
+    }
+}
+
+fn extract_second_call_arg(after_open_paren: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut comma_pos: Option<usize> = None;
+    for (i, ch) in after_open_paren.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    if let Some(c) = comma_pos {
+                        return Some(after_open_paren[c + 1..i].trim());
+                    }
+                    return None;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 && comma_pos.is_none() => {
+                comma_pos = Some(i);
+            }
+            _ => {}
+        }
+    }
+    None
 }

@@ -54,6 +54,10 @@ TOOLS_DEFINITIONS = [
                     "type": "boolean",
                     "description": "Si es true, reporta únicamente diagnósticos sobre archivos modificados en Git (--changed)."
                 },
+                "changed_hunks": {
+                    "type": "boolean",
+                    "description": "Si es true, reporta únicamente diagnósticos en las líneas modificadas de git diff -U0 (--changed-hunks)."
+                },
                 "baseline_path": {
                     "type": "string",
                     "description": "Ruta a archivo baseline para suprimir deuda heredada (--baseline); pase 'default' para usar .asmlint_baseline.json."
@@ -144,6 +148,10 @@ TOOLS_DEFINITIONS = [
                 "changed_only": {
                     "type": "boolean",
                     "description": "Si es true, evalúa únicamente archivos modificados en Git (--changed)."
+                },
+                "changed_hunks": {
+                    "type": "boolean",
+                    "description": "Si es true, evalúa únicamente las líneas modificadas en git diff -U0 (--changed-hunks)."
                 },
                 "strict_verify": {
                     "type": "boolean",
@@ -269,6 +277,7 @@ def _build_scan_args(target_path, arguments):
         ("shm_sync", "--shm"),
         ("strict_verify", "--strict-verify"),
         ("changed_only", "--changed"),
+        ("changed_hunks", "--changed-hunks"),
         ("freeze_contract", "--freeze-contract"),
     ):
         if arguments.get(key):
@@ -402,6 +411,7 @@ def _handle_gate(arguments):
         args.append("--lin")
     for key, flag in (
         ("changed_only", "--changed"),
+        ("changed_hunks", "--changed-hunks"),
         ("strict_verify", "--strict-verify"),
         ("mutate", "--mutate"),
     ):

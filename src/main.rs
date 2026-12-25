@@ -7,8 +7,9 @@ use std::time::Instant;
 use asmlint::adversarial::runner::AdversarialRunner;
 use asmlint::output::lin_format::format_report_lin;
 use asmlint::output::reports::{
-    DEFAULT_BASELINE_FILE, asm_issues_to_unified, collect_git_changed_paths, filter_with_baseline,
-    format_json_report, format_sarif_report, normalize_path_for_match, save_baseline,
+    DEFAULT_BASELINE_FILE, asm_issues_to_unified, collect_git_changed_hunks,
+    collect_git_changed_paths, filter_with_baseline, format_json_report, format_sarif_report,
+    line_in_changed_hunks, normalize_path_for_match, save_baseline,
 };
 use asmlint::output::shm_writer::write_diagnostics_to_shm;
 use asmlint::parser::Parser;
@@ -36,6 +37,7 @@ struct CliOptions {
     fix: bool,
     strict_verify: bool,
     changed: bool,
+    changed_hunks: bool,
     gate: bool,
     mutate: bool,
     min_score: f64,
@@ -60,6 +62,7 @@ impl Default for CliOptions {
             fix: false,
             strict_verify: false,
             changed: false,
+            changed_hunks: false,
             gate: false,
             mutate: false,
             min_score: 80.0,
@@ -95,6 +98,8 @@ fn parse_cli_options(args: &[String]) -> CliOptions {
             opts.strict_verify = true;
         } else if arg == "--changed" {
             opts.changed = true;
+        } else if arg == "--changed-hunks" {
+            opts.changed_hunks = true;
         } else if arg == "--gate" {
             opts.gate = true;
         } else if arg == "--mutate" || (i == 1 && arg == "mutate") {
@@ -212,7 +217,7 @@ fn main() {
         println!("ASMLint v0.3.1 - Super Linter Quirúrgico Universal (ASM, PE64, Rust, Go, JS/TS, HTML/CSS, Python, Lean 4, SQL, Shell, YAML/Docker, Datos, Cloudflare + MEMORIAx SHM)");
         println!("Uso:");
         println!("  asmlint <archivo | carpeta> [--lin | --json | --sarif] [--shm] [--simplify] [--fix]");
-        println!("                            [--strict-verify] [--changed] [--baseline [ruta]] [--write-baseline [ruta]]");
+        println!("                            [--strict-verify] [--changed] [--changed-hunks] [--baseline [ruta]] [--write-baseline [ruta]]");
         println!("                            [--freeze-contract [ruta]] [--verify-contract [ruta]]");
         println!("                            [--gate] [--mutate] [--min-score N] [--max-mutants N] [--timeout N] [--test-cmd CMD]");
         println!("  asmlint mutate <archivo | carpeta> [--changed] [--min-score N] [--max-mutants N] [--timeout N] [--test-cmd CMD] [--lin | --json]");
@@ -440,8 +445,27 @@ fn main() {
             }
         }
 
-        // Filtro incremental --changed (git status --porcelain)
+        // Filtro incremental --changed (git status --porcelain) y --changed-hunks (git diff -U0)
         let mut cross_files = report.scanned_paths.clone();
+        let changed_hunks_map = if opts.changed_hunks {
+            match collect_git_changed_hunks(path_obj) {
+                Ok(hunks) => {
+                    report.diagnostics.retain(|d| {
+                        d.code == "CONTRACT_FROZEN_DRIFT"
+                            || line_in_changed_hunks(&hunks, &d.file, d.line)
+                    });
+                    cross_files.retain(|p| hunks.contains_key(&normalize_path_for_match(p)));
+                    Some(hunks)
+                }
+                Err(e) => {
+                    eprintln!("[asmlint --changed-hunks] {}", e);
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+
         if opts.changed {
             match collect_git_changed_paths(path_obj) {
                 Ok(changed_set) => {
@@ -462,6 +486,12 @@ fn main() {
         if opts.strict_verify {
             let ortho = CrossVerifier::verify_target(path_obj, &cross_files);
             CrossVerifier::merge_deduplicated(&mut report.diagnostics, ortho);
+            if let Some(ref hunks) = changed_hunks_map {
+                report.diagnostics.retain(|d| {
+                    d.code == "CONTRACT_FROZEN_DRIFT"
+                        || line_in_changed_hunks(hunks, &d.file, d.line)
+                });
+            }
         }
 
         if let Some(wb_opt) = &opts.write_baseline {
@@ -569,6 +599,18 @@ fn main() {
         if opts.strict_verify {
             let ortho = CrossVerifier::verify_target(path_obj, &[path_obj.to_path_buf()]);
             CrossVerifier::merge_deduplicated(&mut poly_diags, ortho);
+        }
+
+        if opts.changed_hunks {
+            match collect_git_changed_hunks(path_obj) {
+                Ok(hunks) => {
+                    poly_diags.retain(|d| line_in_changed_hunks(&hunks, &d.file, d.line));
+                }
+                Err(e) => {
+                    eprintln!("[asmlint --changed-hunks] {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
 
         if let Some(wb_opt) = &opts.write_baseline {
@@ -894,10 +936,27 @@ fn emit_polyglot_report(
         return;
     }
     if opts.lin {
+        let err_n = poly_diags
+            .iter()
+            .filter(|d| matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Security))
+            .count();
+        let warn_n = poly_diags
+            .iter()
+            .filter(|d| matches!(d.severity, DiagnosticSeverity::Warning))
+            .count();
+        let perf_n = poly_diags
+            .iter()
+            .filter(|d| matches!(d.severity, DiagnosticSeverity::Performance | DiagnosticSeverity::Note))
+            .count();
+
         if poly_diags.is_empty() {
-            println!("LINT:OK|0_ERRORS");
+            println!("LINT:OK|E=0|W=0|P=0");
         } else {
-            println!("LINT:FAIL|POLY:COUNT:{}[", poly_diags.len());
+            let status = if err_n > 0 { "FAIL" } else { "OK" };
+            println!(
+                "LINT:{status}|E={err_n}|W={warn_n}|P={perf_n}|POLY:COUNT:{}[",
+                poly_diags.len()
+            );
             for d in poly_diags {
                 println!("  {}", d.to_lin_compact());
             }
