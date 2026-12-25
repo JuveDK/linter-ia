@@ -1105,7 +1105,8 @@ fn contains_ident_arg(line: &str, ident: &str) -> bool {
     false
 }
 
-/// SUG-032: Detecta tolerancias sospechosamente flojas en tests marcados como `exact`, `parity` u `oracle`.
+/// SUG-032 & SUG-050: Detecta tolerancias sospechosamente flojas en asserts de tests `exact`/`parity`/`oracle`
+/// exigiendo frontera numérica exacta (evita falsos positivos sobre `0.999999999999` o datos de entrada).
 fn audit_weak_parity_tolerances(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
     let mut in_strict_test = false;
     for (idx, line) in content.lines().enumerate() {
@@ -1120,14 +1121,28 @@ fn audit_weak_parity_tolerances(path: &Path, content: &str, diags: &mut Vec<Unif
             in_strict_test = false;
             continue;
         }
-        if !in_strict_test || line.trim_start().starts_with("//") || line.trim_start().starts_with('#') {
+        let trimmed = line.trim_start();
+        if !in_strict_test || trimmed.starts_with("//") || trimmed.starts_with('#') {
             continue;
         }
-        let weak_tol = lower.contains("< 1e-2")
-            || lower.contains("< 1e-1")
-            || lower.contains("< 0.01")
-            || lower.contains("< 0.1")
-            || lower.contains("> 0.99");
+        // Solo inspeccionar aserciones o definiciones explícitas de tolerancia/umbral
+        let is_assert_or_tol = lower.contains("assert")
+            || lower.contains("expect(")
+            || lower.contains("tol")
+            || lower.contains("eps");
+        if !is_assert_or_tol {
+            continue;
+        }
+        let weak_tol = has_exact_num_comparison(&lower, "<", "1e-2")
+            || has_exact_num_comparison(&lower, "<=", "1e-2")
+            || has_exact_num_comparison(&lower, "<", "1e-1")
+            || has_exact_num_comparison(&lower, "<=", "1e-1")
+            || has_exact_num_comparison(&lower, "<", "0.01")
+            || has_exact_num_comparison(&lower, "<=", "0.01")
+            || has_exact_num_comparison(&lower, "<", "0.1")
+            || has_exact_num_comparison(&lower, "<=", "0.1")
+            || has_exact_num_comparison(&lower, ">", "0.99")
+            || has_exact_num_comparison(&lower, ">=", "0.99");
         if weak_tol {
             diags.push(UnifiedDiagnostic::new(
                 "ai_integrity",
@@ -1142,6 +1157,39 @@ fn audit_weak_parity_tolerances(path: &Path, content: &str, diags: &mut Vec<Unif
     }
 }
 
+fn has_exact_num_comparison(lower: &str, op: &str, literal: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(op) {
+        let abs = pos + rel;
+        let after_op = abs + op.len();
+        // Evitar que `<` matchee `<=` o `>` matchee `>=`
+        if op.len() == 1 && bytes.get(after_op) == Some(&b'=') {
+            pos = after_op;
+            continue;
+        }
+        let mut cursor = after_op;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if lower[cursor..].starts_with(literal) {
+            let end = cursor + literal.len();
+            let next = bytes.get(end).copied();
+            let next2 = bytes.get(end + 1).copied();
+            let continues_number = match next {
+                Some(b'0'..=b'9') | Some(b'.') | Some(b'e') => true,
+                Some(b'_') => matches!(next2, Some(b'0'..=b'9')),
+                _ => false,
+            };
+            if !continues_number {
+                return true;
+            }
+        }
+        pos = after_op;
+    }
+    false
+}
+
 #[cfg(test)]
 mod weak_tolerance_tests {
     use super::*;
@@ -1152,6 +1200,22 @@ mod weak_tolerance_tests {
         let mut diags = Vec::new();
         audit_weak_parity_tolerances(Path::new("parity_test.rs"), src, &mut diags);
         assert!(diags.iter().any(|d| d.code == "AI_TEST_WEAK_TOLERANCE" && d.line == 2));
+    }
+
+    #[test]
+    fn sug050_ignora_alta_precision_y_datos_fuera_de_assert() {
+        let src = r#"
+        fn test_exact_oracle() {
+            let mut mat = vec![0.01_f32; 16 * 16];
+            let pair = (0.01, -2.0);
+            assert!(grad_cos >= 0.999999999999);
+            assert!(cos_sim >= 0.999_999_999_999);
+            assert!((a - b).abs() < 1e-14);
+        }
+        "#;
+        let mut diags = Vec::new();
+        audit_weak_parity_tolerances(Path::new("exact_oracle.rs"), src, &mut diags);
+        assert!(diags.is_empty(), "No debe dar falsos positivos en alta precisión ni datos de entrada: {:?}", diags);
     }
 
     #[test]

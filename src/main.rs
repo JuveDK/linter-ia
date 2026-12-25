@@ -1210,7 +1210,7 @@ fn emit_gate_verdict(
                     || d.code == "CONTRACT_FROZEN_DRIFT"
             })
             .take(20)
-            .map(|d| d.to_lin_compact())
+            .map(|d| d.to_lin_compact_rel(base_dir))
             .collect();
         let payload = serde_json::json!({
             "gate": verdict,
@@ -1246,7 +1246,7 @@ fn emit_gate_verdict(
             if !blockers.is_empty() {
                 println!("BLOCKERS[");
                 for b in blockers {
-                    println!("  {}", b.to_lin_compact());
+                    println!("  {}", b.to_lin_compact_rel(base_dir));
                 }
                 println!("]");
             }

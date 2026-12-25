@@ -1604,7 +1604,9 @@ impl RustLinter {
         let mut test_depth: Option<usize> = None;
         let mut net_handler_depth: Option<usize> = None;
         let mut async_fn_depth: Option<usize> = None;
-        let mut mutex_lock_in_async = false;
+        let mut mutex_lock_depth: Option<usize> = None;
+        let mut sync_closure_depth: Option<usize> = None;
+        let mut pending_sync_closure = false;
 
         let mut pending_test = false;
         let mut sig_buf = String::new();
@@ -1630,12 +1632,20 @@ impl RustLinter {
                 sig_buf.push_str(trimmed);
             }
 
+            if trimmed.contains("spawn_blocking") || trimmed.contains("thread::spawn") {
+                pending_sync_closure = true;
+            }
+
             let mut opens_seen = 0usize;
             for ch in clean_line.chars() {
                 match ch {
                     '{' => {
                         opens_seen += 1;
                         brace_depth += 1;
+                        if pending_sync_closure && sync_closure_depth.is_none() {
+                            sync_closure_depth = Some(brace_depth);
+                            pending_sync_closure = false;
+                        }
                         if pending_test {
                             if test_depth.is_none() {
                                 test_depth = Some(brace_depth);
@@ -1650,7 +1660,7 @@ impl RustLinter {
                             }
                             if Self::is_async_fn_signature(&sig_buf) && async_fn_depth.is_none() {
                                 async_fn_depth = Some(brace_depth);
-                                mutex_lock_in_async = false;
+                                mutex_lock_depth = None;
                             }
                             collecting_fn_sig = false;
                             sig_buf.clear();
@@ -1663,14 +1673,25 @@ impl RustLinter {
                         if net_handler_depth == Some(brace_depth) {
                             net_handler_depth = None;
                         }
+                        if sync_closure_depth == Some(brace_depth) {
+                            sync_closure_depth = None;
+                        }
+                        if let Some(md) = mutex_lock_depth
+                            && brace_depth <= md
+                        {
+                            mutex_lock_depth = None;
+                        }
                         if async_fn_depth == Some(brace_depth) {
                             async_fn_depth = None;
-                            mutex_lock_in_async = false;
+                            mutex_lock_depth = None;
                         }
                         brace_depth = brace_depth.saturating_sub(1);
                     }
                     _ => {}
                 }
+            }
+            if pending_sync_closure && opens_seen == 0 && trimmed.ends_with(';') {
+                pending_sync_closure = false;
             }
 
             if collecting_fn_sig && opens_seen == 0 && trimmed.ends_with(';') {
@@ -1724,13 +1745,18 @@ impl RustLinter {
                     );
                 }
 
-                if trimmed.contains(".lock()") && trimmed.contains('=') {
-                    mutex_lock_in_async = true;
+                if sync_closure_depth.is_none()
+                    && !trimmed.contains("spawn_blocking")
+                    && !trimmed.contains("thread::spawn")
+                    && trimmed.contains(".lock()")
+                    && trimmed.contains('=')
+                {
+                    mutex_lock_depth = Some(brace_depth);
                 }
-                if mutex_lock_in_async && trimmed.contains("drop(") {
-                    mutex_lock_in_async = false;
+                if mutex_lock_depth.is_some() && trimmed.contains("drop(") {
+                    mutex_lock_depth = None;
                 }
-                if mutex_lock_in_async && trimmed.contains(".await") {
+                if mutex_lock_depth.is_some() && trimmed.contains(".await") {
                     let col = clean_line.find(".await").unwrap_or(0) as u32 + 1;
                     diags.push(
                         UnifiedDiagnostic::new(
@@ -1744,7 +1770,7 @@ impl RustLinter {
                         )
                         .with_suggestion("Limite el guard a un bloque `{ ... }` antes de `.await` o use `tokio::sync::Mutex`."),
                     );
-                    mutex_lock_in_async = false;
+                    mutex_lock_depth = None;
                 }
             }
         }
@@ -2236,6 +2262,66 @@ fn prod_inline(x: f64) -> f64 {
             .count();
         assert_eq!(count, 1, "No debe emitir duplicados en la misma línea");
     }
+
+    #[test]
+    fn sug052_reconoce_tupla_if_let_some_y_map_en_getprocaddress() {
+        let src = r#"
+        unsafe fn theme(m: HMODULE) {
+            let set = GetProcAddress(m, s!("SetPreferredAppMode"));
+            let flush = GetProcAddress(m, s!("FlushMenuThemes"));
+            if let (Some(set), Some(flush)) = (set, flush) {
+                let _s: fn() = std::mem::transmute(set);
+                let _f: fn() = std::mem::transmute(flush);
+            }
+            let _opt = Some(m)
+                .and_then(|h| GetProcAddress(h, s!("WNetGetConnectionW")))
+                .map(|f| std::mem::transmute::<_, fn()>(f));
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("menu_theme.rs"), src);
+        assert!(!diags.iter().any(|d| d.code == "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED"));
+    }
+
+    #[test]
+    fn sug053_no_mezcla_as_ptr_y_cast_en_argumentos_distintos() {
+        let src = r#"
+        unsafe fn read_reg(hive: HKEY, key: &[u16], value: &[u16]) {
+            let mut v: u32 = 0;
+            let _ = RegGetValueW(hive, PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr()), RRF_RT_REG_DWORD, None, Some((&mut v as *mut u32).cast()), None);
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("startrecent.rs"), src);
+        assert!(!diags.iter().any(|d| d.code == "RUST_UNALIGNED_PTR_CAST_UB"));
+    }
+
+    #[test]
+    fn sug054_no_falso_positivo_mutex_en_spawn_blocking_ni_bloque_cerrado() {
+        let safe = r#"
+        async fn fetch(mutex: Arc<Mutex<Vec<u8>>>) {
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut guard = mutex.lock().unwrap();
+                guard.push(1);
+            }).await;
+            {
+                let mut g = mutex.lock().unwrap();
+                g.push(2);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        "#;
+        let safe_diags = RustLinter::lint_silicon_only(Path::new("async_ok.rs"), safe);
+        assert!(!safe_diags.iter().any(|d| d.code == "RUST_MUTEX_ACROSS_AWAIT"));
+
+        let bad = r#"
+        async fn bad_hold(mutex: Arc<Mutex<Vec<u8>>>) {
+            let mut guard = mutex.lock().unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            guard.push(1);
+        }
+        "#;
+        let bad_diags = RustLinter::lint_silicon_only(Path::new("async_bad.rs"), bad);
+        assert!(bad_diags.iter().any(|d| d.code == "RUST_MUTEX_ACROSS_AWAIT"));
+    }
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -2345,7 +2431,7 @@ impl RustLinter {
                 ));
             }
             if line.contains("GetProcAddress(") {
-                let window_end = (idx + 6).min(lines.len());
+                let window_end = (idx + 8).min(lines.len());
                 let slice = &lines[idx..window_end];
                 let line_checks_option = line.contains(")?")
                     || line.contains("?;")
@@ -2353,15 +2439,21 @@ impl RustLinter {
                     || line.contains(".ok_or_else(")
                     || line.contains(".unwrap()")
                     || line.contains(".expect(")
-                    || line.contains("if let Some(");
+                    || line.contains("if let Some(")
+                    || line.contains("if let (Some(")
+                    || line.contains(".and_then(")
+                    || line.contains(".map(|");
                 let has_null_check = line_checks_option
                     || slice.iter().any(|l| {
                         l.contains(".is_null()")
                             || l.contains("== std::ptr::null")
                             || l.contains("NonNull::new")
                             || l.contains("if let Some(")
+                            || l.contains("if let (Some(")
                             || l.contains(".ok_or(")
                             || l.contains(".ok_or_else(")
+                            || (l.contains(".map(|") && l.contains("transmute"))
+                            || l.contains(".map(|")
                     });
                 if !has_null_check {
                     for (offset, wline) in slice.iter().enumerate() {
@@ -2503,8 +2595,9 @@ impl RustLinter {
             "% 2", "% 4", "% 8", "& 3", "& 7",
         ];
 
-        let has_byte_ptr_cast = (line.contains(".as_ptr()") || line.contains(".as_mut_ptr()"))
-            && ALIGNED_PTR_CASTS.iter().any(|c| line.contains(c));
+        let has_byte_ptr_cast = ALIGNED_PTR_CASTS
+            .iter()
+            .any(|c| is_direct_byte_ptr_cast(line, c));
         if !has_byte_ptr_cast {
             return;
         }
@@ -2794,4 +2887,44 @@ fn extract_second_call_arg(after_open_paren: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// SUG-053: Verifica que `.as_ptr()`/`.as_mut_ptr()` sea el receptor directo del cast `as *const T`/`as *mut T`
+/// y no otro argumento independiente en la misma línea.
+fn is_direct_byte_ptr_cast(line: &str, cast_pat: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = line[search..].find(cast_pat) {
+        let abs = search + rel;
+        let mut end = abs;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        let mut paren_depth = 0usize;
+        while start > 0 {
+            let b = bytes[start - 1];
+            match b {
+                b')' | b']' => {
+                    paren_depth += 1;
+                    start -= 1;
+                }
+                b'(' | b'[' => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                    start -= 1;
+                }
+                b',' | b';' | b'=' | b'{' if paren_depth == 0 => break,
+                _ => start -= 1,
+            }
+        }
+        let expr = line[start..end].trim();
+        if (expr.contains(".as_ptr()") || expr.contains(".as_mut_ptr()")) && !expr.starts_with('&') {
+            return true;
+        }
+        search = abs + cast_pat.len();
+    }
+    false
 }

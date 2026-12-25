@@ -250,3 +250,28 @@ Estados válidos: `PENDIENTE` | `ACEPTADA` | `IMPLEMENTADA` | `DESCARTADA`
 - **Fecha:** 2026-12-25 11:21 | **Categoría:** `false_positive` | **Regla:** `COMPLEXITY_HIGH_CYCLOMATIC` | **Contexto:** `rustyfiles / crates/rf-app/src/dock/notif_banner.rs (Rust + GPUI Render)`
 - **Detalle / Propuesta:** En UI declarativa en Rust (GPUI `impl Render for View`, Iced, Slint), métodos `render()` que construyen árboles de layout con `.child(...).when(cond, |d| ...).hover(...)` exceden fácilmente 18 puntos de complejidad ciclomática y 160 líneas ejecutables sin contener lógica imperativa compleja (`notif_banner.rs::render` dio 20/18 y 166/160 bloqueando `asmlint_gate`). Propuesta: eximir bloques `impl Render` (o builders declarativos `.when(...)`/`.when_some(...)` de UI) con un presupuesto dedicado más amplio, tal como ya se hace para `match` puros de mapeo constante en Rust.
 
+### [SUG-050] Falso positivo en AI_TEST_WEAK_TOLERANCE por subcadena 0.99 en 0.999999999999 y literales de entrada 0.01 fuera de assert!
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:49 | **Categoría:** `false_positive` | **Regla:** `AI_TEST_WEAK_TOLERANCE` | **Contexto:** `LLM-MATE / src/{main,absorb_sensors,voice_duplex}.rs (Rust tests exact/oracle)`
+- **Detalle / Propuesta:** `AI_TEST_WEAK_TOLERANCE` busca por subcadena `0.01`, `1e-2` o `0.99` en cualquier línea dentro de un `#[test]` cuyo nombre contiene `exact`/`parity`/`oracle`, generando 100% de falsos positivos en LLM-MATE: (1) `src/main.rs:3391` (`assert!(grad_cos >= 0.999999999999)`) dispara por prefijo `0.99` sobre un literal de 12 nueves; (2) `src/absorb_sensors.rs:2389` (`let mut mat = vec![0.01_f32; 16 * 16];`) dispara sobre datos de entrada cuando sus asserts son `< 1e-14` y `>= 0.999_999_999_999`; (3) `src/voice_duplex.rs:1118` (`(0.01, -2.0)`) dispara sobre una tupla de entrada para `log10(0.01) == -2.0` cuando su assert usa `< 1e-10`. Mejora propuesta: restringir la detección a expresiones dentro de `assert!`/`assert_eq!` (o variables de tolerancia explícitas) y exigir frontera numérica al final del literal (`0.99` sin dígitos extra ni `_` detrás).
+
+### [SUG-051] Emitir rutas relativas (no solo basename) en BLOCKERS[...] de asmlint_gate
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:49 | **Categoría:** `mcp_cli` | **Regla:** `ASMLINT_GATE_RELPATH` | **Contexto:** `Linter-IA / asmlint_gate CLI + MCP (Rust)`
+- **Detalle / Propuesta:** `SUG-040` actualizó `asmlint_scan` en formato `lin` para emitir rutas relativas al directorio raíz escaneado (`@src/cpu_asm.rs:1698:1`), pero `asmlint_gate` sigue imprimiendo únicamente el basename dentro de `BLOCKERS[...]` (`@cpu_asm.rs:1698:1`, `@audio_codec.rs:597:1`). Mejora propuesta: aplicar la misma resolución de ruta relativa al root escaneado en la salida `BLOCKERS[...]` de `asmlint_gate` (y en el texto/JSON de `--gate`) para evitar ambigüedad en proyectos multi-carpeta.
+
+### [SUG-052] Reconocer tuplas if let (Some(..)) y .map(|f| transmute(f)) en GetProcAddress de windows-rs
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:53 | **Categoría:** `false_positive` | **Regla:** `RUST_FFI_WIN32_TRANSMUTE_UNCHECKED` | **Contexto:** `rustyfiles / crates/rf-win/src/menu_theme.rs:58 y network.rs:144,233`
+- **Detalle / Propuesta:** Tras SUG-045, `GetProcAddress(...)?` ya no da falso positivo, pero otros dos patrones igualmente seguros sobre `Option<FARPROC>` de `windows-rs` siguen disparando `[ERROR]`: 1) destructuración de tupla `if let (Some(set), Some(flush)) = (set, flush) { std::mem::transmute(set); }` (`menu_theme.rs:58`), y 2) combinadores `.and_then(|m| GetProcAddress(m, ...)).map(|f| std::mem::transmute(f))` (`network.rs:144,233`). Propuesta: aceptar `if let (Some(...), ...)` y `.map(|f| ... transmute(f))` encadenados tras `GetProcAddress` como validaciones válidas de no-nulidad.
+
+### [SUG-053] Falso positivo en RUST_UNALIGNED_PTR_CAST_UB cuando .as_ptr() y as *mut T están en argumentos distintos de la misma línea
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:53 | **Categoría:** `false_positive` | **Regla:** `RUST_UNALIGNED_PTR_CAST_UB` | **Contexto:** `rustyfiles / crates/rf-win/src/dock/startrecent.rs:165`
+- **Detalle / Propuesta:** En `startrecent.rs:165`: `RegGetValueW(hive, PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr()), ..., Some((&mut v as *mut u32).cast()), ...)` la regla dispara `RUST_UNALIGNED_PTR_CAST_UB` aunque `v` es un `u32` correctamente alineado y el `.as_ptr()` pertenece a `key`/`value` (`Vec<u16>`) en otros argumentos de la misma línea. Propuesta: verificar que `.as_ptr()`/`.as_mut_ptr()` sea el receptor inmediato del cast `as *const T` / `as *mut T` (y no otra expresión independiente en la misma línea) y descartar `.cast()` a `c_void` / `u8`.
+
+### [SUG-054] Evitar falso positivo RUST_MUTEX_ACROSS_AWAIT dentro de closure síncrono de spawn_blocking
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 11:55 | **Categoría:** `false_positive` | **Regla:** `RUST_MUTEX_ACROSS_AWAIT` | **Contexto:** `OMP-JDK / crates/omp-herramientas/src/lib.rs:4022-4036 (Rust)`
+- **Detalle / Propuesta:** En una `async fn`, cuando `.lock()` de `std::sync::Mutex` se adquiere y se suelta completamente dentro de un closure síncrono pasado a `tokio::task::spawn_blocking(move || { let mut guard = mutex.lock()...; ... }).await`, la regla `RUST_MUTEX_ACROSS_AWAIT` dispara un falso positivo porque ve `.lock()` y el `.await` externo de `spawn_blocking` en la misma función `async`. Propuesta: delimitar el análisis de `RUST_MUTEX_ACROSS_AWAIT` al ámbito léxico de llaves `{ ... }` del closure/bloque donde vive el guard, ignorando `.await` fuera del closure síncrono de `spawn_blocking` / `thread::spawn`.
+
