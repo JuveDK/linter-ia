@@ -420,13 +420,51 @@ fn main() {
             return;
         }
 
-        let mut report = ProjectLinter::lint_directory(path_obj);
+        // SUG-047: Recolectar filtros Git (--changed / --changed-hunks) ANTES de escanear todos los archivos del directorio
+        let changed_hunks_map = if opts.changed_hunks {
+            match collect_git_changed_hunks(path_obj) {
+                Ok(hunks) => Some(hunks),
+                Err(e) => {
+                    eprintln!("[asmlint --changed-hunks] {}", e);
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+
+        let changed_paths_set = if opts.changed {
+            match collect_git_changed_paths(path_obj) {
+                Ok(set) => Some(set),
+                Err(e) => {
+                    eprintln!("[asmlint --changed] {}", e);
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+
+        let prefilter_set: Option<HashSet<PathBuf>> = match (&changed_paths_set, &changed_hunks_map) {
+            (Some(c), Some(h)) => Some(
+                c.iter()
+                    .filter(|p| h.contains_key(*p))
+                    .cloned()
+                    .collect(),
+            ),
+            (Some(c), None) => Some(c.clone()),
+            (None, Some(h)) => Some(h.keys().cloned().collect()),
+            (None, None) => None,
+        };
+
+        let mut report = ProjectLinter::lint_directory_filtered(path_obj, prefilter_set.as_ref());
 
         // Si pidió --verify-contract explícito distinto del .asmlint_contract.lock auto-auditado
         if let Some(verify_opt) = &opts.verify_contract {
             let lock_path = resolve_sidecar_path(&base_dir, verify_opt, DEFAULT_CONTRACT_LOCK_FILE);
             let default_lock = path_obj.join(DEFAULT_CONTRACT_LOCK_FILE);
-            let already_checked_default = normalize_path_for_match(&lock_path) == normalize_path_for_match(&default_lock)
+            let already_checked_default = prefilter_set.is_none()
+                && normalize_path_for_match(&lock_path) == normalize_path_for_match(&default_lock)
                 && default_lock.is_file();
             if !already_checked_default {
                 match fs::read_to_string(&lock_path)
@@ -445,41 +483,18 @@ fn main() {
             }
         }
 
-        // Filtro incremental --changed (git status --porcelain) y --changed-hunks (git diff -U0)
-        let mut cross_files = report.scanned_paths.clone();
-        let changed_hunks_map = if opts.changed_hunks {
-            match collect_git_changed_hunks(path_obj) {
-                Ok(hunks) => {
-                    report.diagnostics.retain(|d| {
-                        d.code == "CONTRACT_FROZEN_DRIFT"
-                            || line_in_changed_hunks(&hunks, &d.file, d.line)
-                    });
-                    cross_files.retain(|p| hunks.contains_key(&normalize_path_for_match(p)));
-                    Some(hunks)
-                }
-                Err(e) => {
-                    eprintln!("[asmlint --changed-hunks] {}", e);
-                    std::process::exit(1);
-                }
-            }
-        } else {
-            None
-        };
-
-        if opts.changed {
-            match collect_git_changed_paths(path_obj) {
-                Ok(changed_set) => {
-                    report.diagnostics.retain(|d| {
-                        d.code == "CONTRACT_FROZEN_DRIFT"
-                            || changed_set.contains(&normalize_path_for_match(&d.file))
-                    });
-                    cross_files.retain(|p| changed_set.contains(&normalize_path_for_match(p)));
-                }
-                Err(e) => {
-                    eprintln!("[asmlint --changed] {}", e);
-                    std::process::exit(1);
-                }
-            }
+        let cross_files = report.scanned_paths.clone();
+        if let Some(ref hunks) = changed_hunks_map {
+            report.diagnostics.retain(|d| {
+                d.code == "CONTRACT_FROZEN_DRIFT"
+                    || line_in_changed_hunks(hunks, &d.file, d.line)
+            });
+        }
+        if let Some(ref changed_set) = changed_paths_set {
+            report.diagnostics.retain(|d| {
+                d.code == "CONTRACT_FROZEN_DRIFT"
+                    || changed_set.contains(&normalize_path_for_match(&d.file))
+            });
         }
 
         // Verificación cruzada ortogonal (--strict-verify)
@@ -490,6 +505,12 @@ fn main() {
                 report.diagnostics.retain(|d| {
                     d.code == "CONTRACT_FROZEN_DRIFT"
                         || line_in_changed_hunks(hunks, &d.file, d.line)
+                });
+            }
+            if let Some(ref changed_set) = changed_paths_set {
+                report.diagnostics.retain(|d| {
+                    d.code == "CONTRACT_FROZEN_DRIFT"
+                        || changed_set.contains(&normalize_path_for_match(&d.file))
                 });
             }
         }

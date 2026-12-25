@@ -217,6 +217,10 @@ impl PolyglotDispatcher {
             LanguageKind::Asm | LanguageKind::PeBinary | LanguageKind::Unknown => {}
         }
 
+        // SUG-045: Deduplicar diagnósticos idénticos por (archivo, línea, código) manteniendo orden
+        let mut seen = std::collections::HashSet::new();
+        diags.retain(|d| seen.insert((d.file.clone(), d.line, d.code.clone())));
+
         diags
     }
 

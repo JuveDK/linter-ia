@@ -226,27 +226,27 @@ Estados válidos: `PENDIENTE` | `ACEPTADA` | `IMPLEMENTADA` | `DESCARTADA`
 - **Detalle / Propuesta:** En la nueva cabecera compacta `LINT:FAIL|E=39|W=66|P=138`, los hallazgos de seguridad `LINT:S[...]` (como los 39 `RUST_FFI_UNCHECKED_SLICE_LEN_MUL` en workers internos de thread-pool Rust `from_raw_parts(job.a_addr, m_local * j.k)`) se suman en el contador `E=`, mezclando errores bloqueantes de compilación/silicio con avisos de seguridad. Mejora propuesta: (1) desglosar `S=` por separado en la cabecera (`LINT:FAIL|E=0|S=39|W=66|P=138`); y (2) reconocer validación previa (`assert!`/directiva `// @asmlint:checked_slice_bounds`) para distinguir buffers FFI externos no confiables de slices internos de thread-pool Rust.
 
 ### [SUG-045] Falso positivo y duplicados en GetProcAddress de windows-rs (devuelve Option)
-- **Estado:** `PENDIENTE`
+- **Estado:** `IMPLEMENTADA`
 - **Fecha:** 2026-12-25 11:21 | **Categoría:** `false_positive` | **Regla:** `RUST_FFI_WIN32_TRANSMUTE_UNCHECKED` | **Contexto:** `rustyfiles / crates/rf-win/src/bin_silicon.rs (Rust + windows-rs 0.62)`
 - **Detalle / Propuesta:** En crates que usan `windows-rs` (0.5x/0.6x), `windows::Win32::System::LibraryLoader::GetProcAddress` devuelve `Option<unsafe extern "system" fn() -> isize>` (no un raw pointer). El patrón seguro `let open = GetProcAddress(m, s!("NtOpenFile"))?;` ya valida nulidad vía `?` antes del `std::mem::transmute(open)`, pero la regla disparó `[ERROR] RUST_FFI_WIN32_TRANSMUTE_UNCHECKED` y además lo emitió 4 veces duplicado en la misma línea (`bin_silicon.rs:493`). Propuesta: 1) reconocer `?` / `if let Some(...)` / `.ok_or(...)` sobre `GetProcAddress` de `windows-rs` como verificación válida de no-nulidad; 2) deduplicar hallazgos por `(archivo, línea, código_regla)`.
 
 ### [SUG-046] Latencia alta y contención/timeout en asmlint_gate sobre archivos individuales en paralelo
-- **Estado:** `PENDIENTE`
+- **Estado:** `IMPLEMENTADA`
 - **Fecha:** 2026-12-25 11:21 | **Categoría:** `mcp_cli` | **Regla:** `asmlint_gate` | **Contexto:** `rustyfiles (3,960 archivos, invocaciones MCP concurrentes)`
 - **Detalle / Propuesta:** Al probar `asmlint_gate` sobre archivos individuales dentro de un monorepo grande (`rustyfiles`, 3,960 archivos), una sola invocación tardó ~52s (`xml_actions.rs`), y al lanzar 3 llamadas en paralelo sobre archivos de ~150-750 líneas una tardó 2m02s (`notif_banner.rs`) y otra expiró en timeout >3m (`banner_snap.rs`), mientras que `asmlint_scan` sobre todo el proyecto tardó 19.77s. Propuesta: cuando `file_path` apunta a un único archivo `.rs` sin `verify_contract_path`, analizar exclusivamente ese archivo sin recorrer el workspace padre y evitar locks bloqueantes globales en llamadas MCP concurrentes.
 
 ### [SUG-047] changed_only: true escaneó los 3,960 archivos en ruta con espacios en Windows
-- **Estado:** `PENDIENTE`
+- **Estado:** `IMPLEMENTADA`
 - **Fecha:** 2026-12-25 11:21 | **Categoría:** `mcp_cli` | **Regla:** `--changed` | **Contexto:** `rustyfiles (ruta con espacio: D:\PROYECTOS IA\NEUTRO\rustyfiles)`
 - **Detalle / Propuesta:** En `d:\PROYECTOS IA\NEUTRO\rustyfiles` (repo Git válido con ~30 archivos modificados), llamar `asmlint_scan` con `changed_only: true` reportó `Proyecto Universal (3960 archivos)` y emitió 700 hallazgos incluyendo archivos sin cambios en Git (`addons.rs`, `weather.rs`, `foldersize.rs`, etc.). Propuesta: verificar resolución de raíz Git cuando `file_path` tiene espacios en la ruta (`PROYECTOS IA`) y aplicar estrictamente la intersección con `git status --porcelain` (modificados + untracked), mostrando el conteo real de archivos filtrados en el encabezado del reporte.
 
 ### [SUG-048] Eximir mpsc::Sender::send / unbounded_send idiomáticos en AI_SILENT_ERROR_SWALLOW
-- **Estado:** `PENDIENTE`
+- **Estado:** `IMPLEMENTADA`
 - **Fecha:** 2026-12-25 11:21 | **Categoría:** `false_positive` | **Regla:** `AI_SILENT_ERROR_SWALLOW` | **Contexto:** `rustyfiles / crates/rf-win/src/toasts/banner.rs y listener.rs (Rust MPSC)`
 - **Detalle / Propuesta:** La regla marca `let _ = self.tx.send(Msg::Quit);` y `let _ = tx.unbounded_send(ev);` en canales MPSC de Rust (watchers en background, cierres en `Drop`, callbacks de hilos) como descarte silencioso de I/O/persistencia (`banner.rs`, `listener.rs`). En Rust, ignorar `SendError` en un `Sender::send` cuando el receptor ya se cerró al apagar el componente es idiomático y esperado. Propuesta: excluir `Sender::send` / `unbounded_send` / `try_send` (especialmente en `Drop` o hilos de eventos) de `AI_SILENT_ERROR_SWALLOW`, o diferenciarlo de operaciones reales de I/O en disco (`fs::write`, `File::sync_all`, `save`, locks).
 
 ### [SUG-049] Presupuesto adaptado para UI declarativa (impl Render / .when()) en GPUI y frameworks similares
-- **Estado:** `PENDIENTE`
+- **Estado:** `IMPLEMENTADA`
 - **Fecha:** 2026-12-25 11:21 | **Categoría:** `false_positive` | **Regla:** `COMPLEXITY_HIGH_CYCLOMATIC` | **Contexto:** `rustyfiles / crates/rf-app/src/dock/notif_banner.rs (Rust + GPUI Render)`
 - **Detalle / Propuesta:** En UI declarativa en Rust (GPUI `impl Render for View`, Iced, Slint), métodos `render()` que construyen árboles de layout con `.child(...).when(cond, |d| ...).hover(...)` exceden fácilmente 18 puntos de complejidad ciclomática y 160 líneas ejecutables sin contener lógica imperativa compleja (`notif_banner.rs::render` dio 20/18 y 166/160 bloqueando `asmlint_gate`). Propuesta: eximir bloques `impl Render` (o builders declarativos `.when(...)`/`.when_some(...)` de UI) con un presupuesto dedicado más amplio, tal como ya se hace para `match` puros de mapeo constante en Rust.
 

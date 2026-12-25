@@ -13,6 +13,9 @@ const MAX_CYCLOMATIC_WARN: usize = 18;
 const MAX_CYCLOMATIC_HIGH: usize = 30;
 const MAX_NESTING_WARN: usize = 5;
 const MAX_EXEC_LINES_WARN: usize = 160;
+const MAX_CYCLOMATIC_UI_DECLARATIVE: usize = 36;
+const MAX_NESTING_UI_DECLARATIVE: usize = 7;
+const MAX_EXEC_LINES_UI_DECLARATIVE: usize = 320;
 
 pub struct ComplexityLinter;
 
@@ -23,11 +26,14 @@ struct FunctionMetrics {
     cyclomatic: usize,
     max_nesting: usize,
     exec_lines: usize,
+    is_declarative_ui: bool,
 }
 
 impl ComplexityLinter {
     pub fn lint_source(path: &Path, content: &str, lang: LanguageKind) -> Vec<UnifiedDiagnostic> {
         let mut diags = Vec::new();
+        let cfg = crate::polyglot::config::AsmlintConfig::load_from_ancestors(path);
+        let base_max_cyc = cfg.max_cyclomatic.unwrap_or(MAX_CYCLOMATIC_WARN);
         let metrics = match lang {
             LanguageKind::Rust => collect_brace_lang_metrics(&RustLinter::sanitize_rust_lines(content), BraceLang::Rust),
             LanguageKind::Go => collect_brace_lang_metrics(&sanitize_c_style_lines(content), BraceLang::Go),
@@ -47,8 +53,24 @@ impl ComplexityLinter {
         };
 
         for m in metrics {
-            if m.cyclomatic > MAX_CYCLOMATIC_WARN {
-                let sev = if m.cyclomatic > MAX_CYCLOMATIC_HIGH {
+            let max_cyc = if m.is_declarative_ui {
+                base_max_cyc.max(MAX_CYCLOMATIC_UI_DECLARATIVE)
+            } else {
+                base_max_cyc
+            };
+            let max_nest = if m.is_declarative_ui {
+                MAX_NESTING_UI_DECLARATIVE
+            } else {
+                MAX_NESTING_WARN
+            };
+            let max_lines = if m.is_declarative_ui {
+                MAX_EXEC_LINES_UI_DECLARATIVE
+            } else {
+                MAX_EXEC_LINES_WARN
+            };
+
+            if m.cyclomatic > max_cyc {
+                let sev = if m.cyclomatic > MAX_CYCLOMATIC_HIGH.max(max_cyc) {
                     DiagnosticSeverity::Performance
                 } else {
                     DiagnosticSeverity::Warning
@@ -62,7 +84,7 @@ impl ComplexityLinter {
                         1,
                         format!(
                             "Función `{}` supera el presupuesto de complejidad ciclomática ({} > límite {}).",
-                            m.name, m.cyclomatic, MAX_CYCLOMATIC_WARN
+                            m.name, m.cyclomatic, max_cyc
                         ),
                         sev,
                     )
@@ -70,7 +92,7 @@ impl ComplexityLinter {
                 );
             }
 
-            if m.max_nesting > MAX_NESTING_WARN {
+            if m.max_nesting > max_nest {
                 diags.push(
                     UnifiedDiagnostic::new(
                         lang_tag,
@@ -80,7 +102,7 @@ impl ComplexityLinter {
                         1,
                         format!(
                             "Función `{}` alcanza {} niveles de anidamiento (límite {}).",
-                            m.name, m.max_nesting, MAX_NESTING_WARN
+                            m.name, m.max_nesting, max_nest
                         ),
                         DiagnosticSeverity::Warning,
                     )
@@ -88,7 +110,7 @@ impl ComplexityLinter {
                 );
             }
 
-            if m.exec_lines > MAX_EXEC_LINES_WARN {
+            if m.exec_lines > max_lines {
                 diags.push(
                     UnifiedDiagnostic::new(
                         lang_tag,
@@ -98,7 +120,7 @@ impl ComplexityLinter {
                         1,
                         format!(
                             "Función `{}` excede el presupuesto de longitud ({} líneas ejecutables > {}).",
-                            m.name, m.exec_lines, MAX_EXEC_LINES_WARN
+                            m.name, m.exec_lines, max_lines
                         ),
                         DiagnosticSeverity::Performance,
                     )
@@ -136,10 +158,23 @@ fn collect_brace_lang_metrics(clean_lines: &[String], lang: BraceLang) -> Vec<Fu
     let mut brace_depth = 0usize;
     let mut pending_sig: Option<(String, u32)> = None;
     let mut match_stack: Vec<RustMatchTracker> = Vec::new();
+    let mut render_impl_depth: Option<usize> = None;
 
     for (idx, line) in clean_lines.iter().enumerate() {
         let line_num = (idx + 1) as u32;
         let trimmed = line.trim();
+
+        let opens = line.bytes().filter(|&b| b == b'{').count();
+        let closes = line.bytes().filter(|&b| b == b'}').count();
+
+        if lang == BraceLang::Rust
+            && render_impl_depth.is_none()
+            && trimmed.starts_with("impl ")
+            && (trimmed.contains("Render for ") || trimmed.contains("RenderOnce for "))
+            && opens > 0
+        {
+            render_impl_depth = Some(brace_depth);
+        }
 
         if active_fn.is_none()
             && !trimmed.is_empty()
@@ -148,20 +183,19 @@ fn collect_brace_lang_metrics(clean_lines: &[String], lang: BraceLang) -> Vec<Fu
             pending_sig = Some((name, line_num));
         }
 
-        let opens = line.bytes().filter(|&b| b == b'{').count();
-        let closes = line.bytes().filter(|&b| b == b'}').count();
-
         if active_fn.is_none()
             && let Some((name, s_line)) = pending_sig.as_ref()
         {
             if opens > 0 {
                 fn_entry_depth = brace_depth;
+                let in_render_impl = render_impl_depth.is_some();
                 active_fn = Some(FunctionMetrics {
                     name: name.clone(),
                     start_line: *s_line,
                     cyclomatic: 1,
                     max_nesting: 0,
                     exec_lines: 0,
+                    is_declarative_ui: in_render_impl,
                 });
                 pending_sig = None;
                 match_stack.clear();
@@ -179,7 +213,24 @@ fn collect_brace_lang_metrics(clean_lines: &[String], lang: BraceLang) -> Vec<Fu
 
         brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
 
+        if let Some(rd) = render_impl_depth
+            && brace_depth <= rd
+            && closes > 0
+        {
+            render_impl_depth = None;
+        }
+
         if let Some(ref mut m) = active_fn {
+            if lang == BraceLang::Rust
+                && !m.is_declarative_ui
+                && matches!(m.name.as_str(), "render" | "view")
+                && (trimmed.contains(".child(")
+                    || trimmed.contains(".children(")
+                    || trimmed.contains(".when(")
+                    || trimmed.contains(".when_some("))
+            {
+                m.is_declarative_ui = true;
+            }
             if opens_rust_match {
                 match_stack.push(RustMatchTracker {
                     entry_depth: prev_depth,
@@ -476,6 +527,7 @@ fn collect_python_metrics(content: &str) -> Vec<FunctionMetrics> {
                     cyclomatic: 1,
                     max_nesting: 0,
                     exec_lines: 0,
+                    is_declarative_ui: false,
                 },
                 indent,
             ));
@@ -510,6 +562,7 @@ fn collect_asm_proc_metrics(content: &str) -> Vec<FunctionMetrics> {
                 cyclomatic: 1,
                 max_nesting: 0,
                 exec_lines: 0,
+                is_declarative_ui: false,
             });
             continue;
         }
@@ -616,4 +669,24 @@ fn sanitize_c_style_lines(content: &str) -> Vec<String> {
     }
 
     out.lines().map(|l| l.to_string()).collect()
+}
+
+#[cfg(test)]
+mod ui_declarative_tests {
+    use super::*;
+
+    #[test]
+    fn sug049_impl_render_declarativo_usa_presupuesto_ampliado() {
+        let mut src = String::from("impl Render for NotifBanner {\n    fn render(&mut self) -> impl IntoElement {\n        let mut el = div();\n");
+        for i in 0..20 {
+            src.push_str(&format!("        if self.flag_{i} {{ el = el.child(span()); }}\n"));
+        }
+        src.push_str("        el\n    }\n}\n");
+        let diags = ComplexityLinter::lint_source(Path::new("notif_banner.rs"), &src, LanguageKind::Rust);
+        assert!(
+            !diags.iter().any(|d| d.code == "COMPLEXITY_HIGH_CYCLOMATIC"),
+            "impl Render con 21 puntos ciclomáticos no debe bloquear: {:?}",
+            diags
+        );
+    }
 }

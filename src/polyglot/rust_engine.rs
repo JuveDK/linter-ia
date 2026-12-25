@@ -28,16 +28,20 @@ struct InlineAsmBlock {
 }
 
 impl RustLinter {
-    /// Audita código fuente Rust (.rs o proyecto Cargo)
+    /// Audita código fuente Rust en pase estático rápido Pure-Rust (<50ms, sin invocar procesos externos de Cargo).
+    /// La doble verificación con `cargo clippy` se reserva a `--strict-verify` (`CrossVerifier`) o `lint_with_cargo_clippy`.
     pub fn lint_source(path: &Path, content: &str) -> Vec<UnifiedDiagnostic> {
+        Self::lint_silicon_only(path, content)
+    }
+
+    /// Auditoría Rust + invocación explícita de `cargo clippy` sobre el crate padre.
+    pub fn lint_with_cargo_clippy(path: &Path, content: &str) -> Vec<UnifiedDiagnostic> {
         let mut diagnostics = Self::lint_silicon_only(path, content);
-
-        // 3. CAPA 2: Orquestación del 100% de capacidades Clippy y Cargo Check si está en un crate
         if let Some(parent) = path.parent()
-            && Self::find_cargo_toml(parent).is_some() {
-                Self::orchestrate_cargo_clippy(path, &mut diagnostics);
-            }
-
+            && Self::find_cargo_toml(parent).is_some()
+        {
+            Self::orchestrate_cargo_clippy(path, &mut diagnostics);
+        }
         diagnostics
     }
 
@@ -2204,6 +2208,34 @@ fn prod_inline(x: f64) -> f64 {
         let diags = RustLinter::lint_silicon_only(Path::new("pool.rs"), src);
         assert!(!diags.iter().any(|d| d.code == "RUST_FFI_UNCHECKED_SLICE_LEN_MUL"));
     }
+
+    #[test]
+    fn sug045_windows_rs_option_y_dedup_getprocaddress() {
+        let safe_windows_rs = r#"
+        fn load_nt(m: HMODULE) -> Option<fn()> {
+            let open = GetProcAddress(m, s!("NtOpenFile"))?;
+            let f: fn() = unsafe { std::mem::transmute(open) };
+            Some(f)
+        }
+        "#;
+        let ok_diags = RustLinter::lint_silicon_only(Path::new("bin_silicon.rs"), safe_windows_rs);
+        assert!(!ok_diags.iter().any(|d| d.code == "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED"));
+
+        let multi_unsafe = r#"
+        fn load_raw(m: isize) {
+            let p1 = GetProcAddress(m, c"a".as_ptr());
+            let p2 = GetProcAddress(m, c"b".as_ptr());
+            let p3 = GetProcAddress(m, c"c".as_ptr());
+            let _f: fn() = unsafe { std::mem::transmute(p1) };
+        }
+        "#;
+        let bad_diags = RustLinter::lint_silicon_only(Path::new("raw_ffi.rs"), multi_unsafe);
+        let count = bad_diags
+            .iter()
+            .filter(|d| d.code == "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED")
+            .count();
+        assert_eq!(count, 1, "No debe emitir duplicados en la misma línea");
+    }
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -2280,9 +2312,10 @@ impl RustLinter {
 
     /// SUG-029: Auditor FFI Win32/COM (transmute sin `.is_null()` y handles sin liberación).
     fn audit_win32_com_ffi_lifecycle(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
-        let lines: Vec<&str> = content.lines().collect();
-        let has_free_library = content.contains("FreeLibrary");
-        let has_co_uninit = content.contains("CoUninitialize");
+        let lines = Self::sanitize_rust_lines(content);
+        let clean_joined = lines.join("\n");
+        let has_free_library = clean_joined.contains("FreeLibrary");
+        let has_co_uninit = clean_joined.contains("CoUninitialize");
 
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
@@ -2314,19 +2347,41 @@ impl RustLinter {
             if line.contains("GetProcAddress(") {
                 let window_end = (idx + 6).min(lines.len());
                 let slice = &lines[idx..window_end];
-                let has_null_check = slice.iter().any(|l| l.contains(".is_null()") || l.contains("== std::ptr::null") || l.contains("NonNull::new"));
+                let line_checks_option = line.contains(")?")
+                    || line.contains("?;")
+                    || line.contains(".ok_or(")
+                    || line.contains(".ok_or_else(")
+                    || line.contains(".unwrap()")
+                    || line.contains(".expect(")
+                    || line.contains("if let Some(");
+                let has_null_check = line_checks_option
+                    || slice.iter().any(|l| {
+                        l.contains(".is_null()")
+                            || l.contains("== std::ptr::null")
+                            || l.contains("NonNull::new")
+                            || l.contains("if let Some(")
+                            || l.contains(".ok_or(")
+                            || l.contains(".ok_or_else(")
+                    });
                 if !has_null_check {
                     for (offset, wline) in slice.iter().enumerate() {
                         if wline.contains("transmute") {
-                            diags.push(UnifiedDiagnostic::new(
-                                "rust",
-                                "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED",
-                                path,
-                                (idx + offset + 1) as u32,
-                                1,
-                                "`transmute` sobre puntero de `GetProcAddress` sin comprobar `.is_null()` antes.",
-                                DiagnosticSeverity::Error,
-                            ));
+                            let target_line = (idx + offset + 1) as u32;
+                            let already_reported = diags.iter().any(|d| {
+                                d.code == "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED"
+                                    && d.line == target_line
+                            });
+                            if !already_reported {
+                                diags.push(UnifiedDiagnostic::new(
+                                    "rust",
+                                    "RUST_FFI_WIN32_TRANSMUTE_UNCHECKED",
+                                    path,
+                                    target_line,
+                                    1,
+                                    "`transmute` sobre puntero de `GetProcAddress` sin comprobar `.is_null()` antes.",
+                                    DiagnosticSeverity::Error,
+                                ));
+                            }
                             break;
                         }
                     }

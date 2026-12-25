@@ -222,7 +222,6 @@ fn audit_rust_integrity(
                 ".execute(",
                 ".try_lock(",
                 ".lock(",
-                ".send(",
                 ".set_len(",
             ];
             if critical_calls.iter().any(|pat| trimmed.contains(pat)) {
@@ -1153,5 +1152,21 @@ mod weak_tolerance_tests {
         let mut diags = Vec::new();
         audit_weak_parity_tolerances(Path::new("parity_test.rs"), src, &mut diags);
         assert!(diags.iter().any(|d| d.code == "AI_TEST_WEAK_TOLERANCE" && d.line == 2));
+    }
+
+    #[test]
+    fn sug048_exime_mpsc_send_idiomatico_en_silent_error_swallow() {
+        let src = r#"
+        fn shutdown(&self, file: &mut File) {
+            let _ = self.tx.send(Msg::Quit);
+            let _ = self.tx.unbounded_send(ev);
+            let _ = self.tx.try_send(ev);
+            let _ = file.flush();
+        }
+        "#;
+        let diags = AiIntegrityLinter::lint_source(Path::new("banner.rs"), src, LanguageKind::Rust);
+        let swallows: Vec<_> = diags.iter().filter(|d| d.code == "AI_SILENT_ERROR_SWALLOW").collect();
+        assert_eq!(swallows.len(), 1, "Solo file.flush() debe disparar AI_SILENT_ERROR_SWALLOW: {:?}", swallows);
+        assert_eq!(swallows[0].line, 6);
     }
 }

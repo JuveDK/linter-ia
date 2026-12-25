@@ -247,9 +247,14 @@ pub fn filter_with_baseline(
 
 /// Obtiene el conjunto de rutas absolutas modificadas o sin seguimiento según `git status --porcelain`.
 pub fn collect_git_changed_paths(target_dir: &Path) -> Result<HashSet<PathBuf>, String> {
+    let query_dir = if target_dir.is_file() {
+        target_dir.parent().unwrap_or(target_dir)
+    } else {
+        target_dir
+    };
     let top_out = Command::new("git")
         .arg("-C")
-        .arg(target_dir)
+        .arg(query_dir)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .map_err(|e| format!("No se pudo ejecutar git: {}", e))?;
@@ -262,7 +267,7 @@ pub fn collect_git_changed_paths(target_dir: &Path) -> Result<HashSet<PathBuf>, 
     let st_out = Command::new("git")
         .arg("-C")
         .arg(&repo_root)
-        .args(["status", "--porcelain", "-uall"])
+        .args(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
         .output()
         .map_err(|e| format!("Error consultando `git status`: {}", e))?;
 
@@ -301,7 +306,17 @@ pub fn collect_git_changed_paths(target_dir: &Path) -> Result<HashSet<PathBuf>, 
 }
 
 pub fn normalize_path_for_match(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(stripped.replace('/', "\\").to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canon
+    }
 }
 
 /// SUG-038: Parsea los rangos `@@ -a,b +c,d @@` de `git diff -U0` y devuelve
@@ -399,7 +414,7 @@ pub fn collect_git_changed_hunks(target_path: &Path) -> Result<HashMap<PathBuf, 
     if let Ok(st_out) = Command::new("git")
         .arg("-C")
         .arg(&repo_root)
-        .args(["status", "--porcelain", "-uall"])
+        .args(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
         .output()
         && st_out.status.success()
     {

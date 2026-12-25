@@ -71,21 +71,38 @@ pub struct ProjectLinter;
 impl ProjectLinter {
     /// Audita recursivamente un directorio completo: cada archivo soportado + secretos + Workers + Contratos API + Lock congelado.
     pub fn lint_directory(root_dir: &Path) -> ProjectAuditReport {
+        Self::lint_directory_filtered(root_dir, None)
+    }
+
+    /// SUG-047: Audita un directorio filtrando la lista de archivos ANTES de leer/analizar
+    /// (cuando `allowed_paths` es `Some(set)`, p. ej. bajo `--changed` o `--changed-hunks`).
+    pub fn lint_directory_filtered(
+        root_dir: &Path,
+        allowed_paths: Option<&std::collections::HashSet<PathBuf>>,
+    ) -> ProjectAuditReport {
         let mut files = Vec::new();
         collect_supported_files(root_dir, root_dir, &mut files);
+        if let Some(allowed) = allowed_paths {
+            files.retain(|p| {
+                allowed.contains(&crate::output::reports::normalize_path_for_match(p))
+            });
+        }
         let mut report = Self::lint_file_list(&files, Some(root_dir));
-        let default_lock = root_dir.join(DEFAULT_CONTRACT_LOCK_FILE);
-        if default_lock.is_file()
-            && let Ok(raw_lock) = fs::read_to_string(&default_lock)
-            && let Ok(lock) = serde_json::from_str::<ContractLockSnapshot>(&raw_lock)
-        {
-            Self::verify_contract_lock_against_files(
-                &files,
-                root_dir,
-                &default_lock,
-                &lock,
-                &mut report.diagnostics,
-            );
+        // Si no está filtrado a subconjunto parcial, verificar lock congelado completo
+        if allowed_paths.is_none() {
+            let default_lock = root_dir.join(DEFAULT_CONTRACT_LOCK_FILE);
+            if default_lock.is_file()
+                && let Ok(raw_lock) = fs::read_to_string(&default_lock)
+                && let Ok(lock) = serde_json::from_str::<ContractLockSnapshot>(&raw_lock)
+            {
+                Self::verify_contract_lock_against_files(
+                    &files,
+                    root_dir,
+                    &default_lock,
+                    &lock,
+                    &mut report.diagnostics,
+                );
+            }
         }
         report
     }
