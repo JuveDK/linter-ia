@@ -334,6 +334,9 @@ fn audit_win32_sta_enum_gdi_timer(
     audit_enum_windows_alloc(path, content, clean_lines, diags);
     audit_gdi_handle_leaks(path, content, clean_lines, diags);
     audit_high_res_timer_raii(path, content, clean_lines, diags);
+    audit_set_window_pos_in_loop(path, content, clean_lines, diags);
+    audit_gpui_reentrant_win32_in_open_window(path, content, clean_lines, diags);
+    audit_gpui_into_element_early_return_mismatch(path, content, clean_lines, diags);
 }
 
 /// SUG-058: `PeekMessageW` + `thread::sleep` en un bucle STA.
@@ -577,6 +580,199 @@ fn audit_high_res_timer_raii(
     }
 }
 
+/// SUG-078: `SetWindowPos` dentro de un bucle sin `BeginDeferWindowPos`/`EndDeferWindowPos`.
+fn audit_set_window_pos_in_loop(
+    path: &Path,
+    content: &str,
+    clean_lines: &[String],
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    if !content.contains("SetWindowPos(") || content.contains("BeginDeferWindowPos") {
+        return;
+    }
+    let mut loop_stack: Vec<usize> = Vec::new();
+    let mut depth = 0usize;
+    let mut pending_loop = false;
+    let mut in_cfg_test = false;
+
+    for (idx, line) in clean_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.contains("#[cfg(test)]") {
+            in_cfg_test = true;
+        }
+        if is_loop_header(trimmed) {
+            pending_loop = true;
+        }
+        advance_loop_braces(line, &mut depth, &mut pending_loop, &mut loop_stack);
+        if !in_cfg_test && !loop_stack.is_empty() && trimmed.contains("SetWindowPos(") {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_WIN32_SETPOS_IN_LOOP_WITHOUT_DEFER",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "`SetWindowPos` llamado dentro de un bucle sin `BeginDeferWindowPos`: puede desfasar ventanas en ciclos DWM distintos.",
+                    DiagnosticSeverity::Performance,
+                )
+                .with_suggestion("Use `BeginDeferWindowPos` + `DeferWindowPos` + `EndDeferWindowPos` para mover múltiples ventanas atómicamente en un solo VSync."),
+            );
+        }
+    }
+}
+
+/// SUG-079 (aislado a Rust+GPUI): Llamadas Win32 síncronas dentro de `open_window*`/`update_window` sin `.defer(`.
+fn audit_gpui_reentrant_win32_in_open_window(
+    path: &Path,
+    content: &str,
+    clean_lines: &[String],
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    let uses_gpui_window = content.contains("open_window(")
+        || content.contains("open_window_sync(")
+        || content.contains("update_window(");
+    if !uses_gpui_window {
+        return;
+    }
+    let mut depth = 0usize;
+    let mut win_depth: Option<usize> = None;
+    let mut defer_depth: Option<usize> = None;
+    let mut pending_win = false;
+    let mut pending_defer = false;
+
+    for (idx, line) in clean_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.contains("open_window(")
+            || trimmed.contains("open_window_sync(")
+            || trimmed.contains("update_window(")
+        {
+            pending_win = true;
+        }
+        if win_depth.is_some() && trimmed.contains(".defer(") {
+            pending_defer = true;
+        }
+        update_ui_scopes(
+            line,
+            &mut depth,
+            &mut pending_win,
+            &mut win_depth,
+            &mut pending_defer,
+            &mut defer_depth,
+        );
+        if win_depth.is_some() && defer_depth.is_none() && is_sync_win32_reentrant_call(trimmed) {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "rust",
+                    "RUST_GPUI_REENTRANT_WIN32_IN_OPEN_WINDOW",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "Llamada Win32 síncrona dentro de `open_window*`/`update_window` sin `.defer(...)`: riesgo de re-entrancia `RefCell already borrowed`.",
+                    DiagnosticSeverity::Warning,
+                )
+                .with_suggestion("Envuelva la llamada Win32 (`SetWindowPos`/`SendMessageW`/`ShowWindow`) en `cx.defer(move |_| ...)`."),
+            );
+        }
+    }
+}
+
+fn is_sync_win32_reentrant_call(trimmed: &str) -> bool {
+    (trimmed.contains("SetWindowPos(") && trimmed.contains("SWP_FRAMECHANGED"))
+        || trimmed.contains("SendMessageW(")
+        || trimmed.contains("MoveWindow(")
+        || trimmed.contains("ShowWindow(")
+}
+
+/// SUG-085 (aislado a Rust+GPUI): Detecta mismatch `Div` vs `Stateful<Div>` en early returns de `-> impl IntoElement`.
+fn audit_gpui_into_element_early_return_mismatch(
+    path: &Path,
+    content: &str,
+    clean_lines: &[String],
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    if !content.contains("-> impl IntoElement") {
+        return;
+    }
+    let mut depth = 0usize;
+    let mut fn_depth: Option<usize> = None;
+    let mut pending_fn = false;
+    let mut early_div_line: Option<u32> = None;
+    let mut has_stateful_div = false;
+
+    for (idx, line) in clean_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.contains("-> impl IntoElement") {
+            pending_fn = true;
+        }
+        if fn_depth.is_some() {
+            if trimmed.starts_with("return div()")
+                && !trimmed.contains(".id(")
+                && !trimmed.contains(".into_any_element()")
+            {
+                early_div_line = Some((idx + 1) as u32);
+            }
+            if trimmed.contains("div().id(") || trimmed.contains("div().id (") {
+                has_stateful_div = true;
+            }
+        }
+        advance_into_element_fn(
+            line,
+            path,
+            &mut depth,
+            &mut pending_fn,
+            &mut fn_depth,
+            &mut early_div_line,
+            &mut has_stateful_div,
+            diags,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_into_element_fn(
+    line: &str,
+    path: &Path,
+    depth: &mut usize,
+    pending_fn: &mut bool,
+    fn_depth: &mut Option<usize>,
+    early_div_line: &mut Option<u32>,
+    has_stateful_div: &mut bool,
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    for ch in line.chars() {
+        if ch == '{' {
+            *depth += 1;
+            if *pending_fn && fn_depth.is_none() {
+                *fn_depth = Some(*depth);
+                *pending_fn = false;
+                *early_div_line = None;
+                *has_stateful_div = false;
+            }
+        } else if ch == '}' {
+            if *fn_depth == Some(*depth) {
+                if let Some(el) = *early_div_line
+                    && *has_stateful_div
+                {
+                    diags.push(
+                        UnifiedDiagnostic::new(
+                            "rust",
+                            "RUST_GPUI_EARLY_RETURN_INTO_ELEMENT_MISMATCH",
+                            path,
+                            el,
+                            1,
+                            "Early return `return div()` (sin `.id()`) mezclado con retorno `div().id(...)` (`Stateful<Div>`) en `-> impl IntoElement`: error de tipo E0308.",
+                            DiagnosticSeverity::Error,
+                        )
+                        .with_suggestion("Agregue `.id(...)` al `div()` del early return o unifique ambos con `.into_any_element()`."),
+                    );
+                }
+                *fn_depth = None;
+            }
+            *depth = depth.saturating_sub(1);
+        }
+    }
+}
+
 fn is_loop_header(trimmed: &str) -> bool {
     trimmed.starts_with("for ")
         || trimmed.starts_with("while ")
@@ -712,5 +908,42 @@ mod tests {
         let loop_diags = RustLinter::lint_silicon_only(Path::new("loops.rs"), loops);
         assert!(loop_diags.iter().any(|d| d.code == "RUST_LOOP_INVARIANT_EXPENSIVE_INIT"));
         assert!(loop_diags.iter().any(|d| d.code == "RUST_VEC_CONTAINS_IN_LOOP"));
+    }
+
+    #[test]
+    fn sug078_079_085_win32_defer_y_gpui_aislado() {
+        let win_loop = r#"
+        fn layout(hwnds: &[HWND]) {
+            for &h in hwnds {
+                unsafe { SetWindowPos(h, 0, 0, 0, 100, 50, 0); }
+            }
+        }
+        "#;
+        assert!(RustLinter::lint_silicon_only(Path::new("host.rs"), win_loop)
+            .iter()
+            .any(|d| d.code == "RUST_WIN32_SETPOS_IN_LOOP_WITHOUT_DEFER"));
+
+        let gpui_reentrant = r#"
+        fn open(cx: &mut App) {
+            cx.open_window_sync(opts, |win, cx| {
+                unsafe { SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED); }
+            });
+        }
+        "#;
+        assert!(RustLinter::lint_silicon_only(Path::new("radial.rs"), gpui_reentrant)
+            .iter()
+            .any(|d| d.code == "RUST_GPUI_REENTRANT_WIN32_IN_OPEN_WINDOW"));
+
+        let gpui_mismatch = r#"
+        fn render(&mut self) -> impl IntoElement {
+            if !self.open {
+                return div().size_full();
+            }
+            div().id("root").size_full()
+        }
+        "#;
+        assert!(RustLinter::lint_silicon_only(Path::new("radial2.rs"), gpui_mismatch)
+            .iter()
+            .any(|d| d.code == "RUST_GPUI_EARLY_RETURN_INTO_ELEMENT_MISMATCH"));
     }
 }

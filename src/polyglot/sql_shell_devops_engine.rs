@@ -246,6 +246,8 @@ impl ShellLinter {
                     ),
                 );
             }
+
+            check_protected_registry_write("powershell", path, &lower, line_num, &mut diags);
         }
 
         if code_lines >= 8 && !has_error_stop && !has_try_catch {
@@ -291,8 +293,50 @@ impl ShellLinter {
                     .with_suggestion("Valide con `if defined VAR` y envuelva rutas en comillas."),
                 );
             }
+
+            check_protected_registry_write("batch", path, &lower, line_num, &mut diags);
         }
         diags
+    }
+}
+
+/// SUG-087: Detecta escrituras directas en claves del registro propiedad de SYSTEM/TrustedInstaller.
+fn check_protected_registry_write(
+    lang: &'static str,
+    path: &Path,
+    lower: &str,
+    line_num: u32,
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    let is_reg_write = lower.contains("set-itemproperty")
+        || lower.contains("new-itemproperty")
+        || lower.contains("remove-itemproperty")
+        || lower.contains("reg add")
+        || lower.contains("reg delete");
+    if !is_reg_write {
+        return;
+    }
+    const PROTECTED_SUBTREES: &[&str] = &[
+        "\\power\\user\\powerschemes",
+        "\\services\\trustedinstaller",
+        "hklm:\\sam",
+        "hklm\\sam",
+        "hklm:\\security",
+        "hklm\\security",
+    ];
+    if PROTECTED_SUBTREES.iter().any(|sub| lower.contains(sub)) {
+        diags.push(
+            UnifiedDiagnostic::new(
+                lang,
+                "PS_SYSTEM_PROTECTED_REGISTRY_WRITE",
+                path,
+                line_num,
+                1,
+                "Escritura directa en clave del Registro propiedad de `SYSTEM`/`TrustedInstaller`: fallará con `Access denied` incluso como Administrador.",
+                DiagnosticSeverity::Warning,
+            )
+            .with_suggestion("Use la CLI soportada por Windows (ej. `powercfg`) o ejecute el cambio mediante tarea programada bajo `NT AUTHORITY\\SYSTEM`."),
+        );
     }
 }
 
@@ -806,4 +850,23 @@ fn contains_sql_kw(upper_collapsed: &str, kw: &str) -> bool {
     upper_collapsed
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|tok| tok == kw)
+}
+
+#[cfg(test)]
+mod ps_registry_tests {
+    use super::*;
+
+    #[test]
+    fn sug087_detecta_escritura_registro_system_en_ps_y_bat() {
+        let ps = r#"
+        $ErrorActionPreference = "Stop"
+        Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes" -Name "ActivePowerScheme" -Value "abc"
+        "#;
+        let diags = ShellLinter::lint_powershell(Path::new("opt.ps1"), ps);
+        assert!(diags.iter().any(|d| d.code == "PS_SYSTEM_PROTECTED_REGISTRY_WRITE"));
+
+        let bat = "reg add HKLM\\SYSTEM\\CurrentControlSet\\Services\\TrustedInstaller /v Start /t REG_DWORD /d 4 /f\n";
+        let bdiags = ShellLinter::lint_batch(Path::new("opt.bat"), bat);
+        assert!(bdiags.iter().any(|d| d.code == "PS_SYSTEM_PROTECTED_REGISTRY_WRITE"));
+    }
 }

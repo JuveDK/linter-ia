@@ -74,6 +74,8 @@ impl RustLinter {
         let mut test_scope_depth: Option<usize> = None;
         let mut pending_once_init = false;
         let mut once_init_depth: Option<usize> = None;
+        let mut pending_ui_cb = false;
+        let mut ui_cb_depth: Option<usize> = None;
 
         for (idx, clean_line) in clean_lines.iter().enumerate() {
             let line_num = (idx + 1) as u32;
@@ -87,6 +89,10 @@ impl RustLinter {
                 || trimmed.contains(".call_once(")
             {
                 pending_once_init = true;
+            }
+            let line_starts_ui_cb = is_ui_event_callback_line(trimmed);
+            if line_starts_ui_cb {
+                pending_ui_cb = true;
             }
 
             if trimmed.starts_with("for ")
@@ -119,6 +125,12 @@ impl RustLinter {
                             }
                             pending_once_init = false;
                         }
+                        if pending_ui_cb {
+                            if ui_cb_depth.is_none() {
+                                ui_cb_depth = Some(current_brace_depth);
+                            }
+                            pending_ui_cb = false;
+                        }
                     }
                     '}' => {
                         if let Some(&depth) = loop_stack.last()
@@ -134,6 +146,11 @@ impl RustLinter {
                         {
                             once_init_depth = None;
                         }
+                        if let Some(ud) = ui_cb_depth
+                            && current_brace_depth <= ud
+                        {
+                            ui_cb_depth = None;
+                        }
                         current_brace_depth = current_brace_depth.saturating_sub(1);
                     }
                     _ => {}
@@ -146,13 +163,22 @@ impl RustLinter {
             if pending_once_init && opens_seen == 0 && trimmed.ends_with(';') {
                 pending_once_init = false;
             }
+            if pending_ui_cb && opens_seen == 0 && trimmed.ends_with(';') {
+                pending_ui_cb = false;
+            }
 
             let in_loop = !loop_stack.is_empty();
             let in_test = test_scope_depth.is_some();
             let in_once_init = once_init_depth.is_some();
+            let in_ui_cb = ui_cb_depth.is_some() || line_starts_ui_cb;
 
-            // Regla: .clone() innecesario dentro de bucle caliente
-            if in_loop && !is_cold_file && trimmed.contains(".clone()") {
+            // Regla (SUG-074): .clone() innecesario dentro de bucle caliente (exime Arc/Rc/SharedString O(1) y callbacks UI)
+            if in_loop
+                && !is_cold_file
+                && !in_ui_cb
+                && trimmed.contains(".clone()")
+                && !is_cheap_refcount_clone(trimmed, content)
+            {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_PATH_CLONE",
@@ -164,8 +190,12 @@ impl RustLinter {
                 ).with_suggestion("Considere pasar una referencia prestada (&T) o usar un cursor de iteración."));
             }
 
-            // Regla: String::from o to_string dentro de bucle caliente
-            if in_loop && !is_cold_file && (trimmed.contains(".to_string()") || trimmed.contains("String::from(")) {
+            // Regla (SUG-075): String::from o to_string dentro de bucle caliente (exime callbacks UI on_click/on_hover)
+            if in_loop
+                && !is_cold_file
+                && !in_ui_cb
+                && (trimmed.contains(".to_string()") || trimmed.contains("String::from("))
+            {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_PATH_HEAP_ALLOC",
@@ -190,7 +220,7 @@ impl RustLinter {
                 ).with_suggestion("Use un pool persistente lock-free basado en épocas (parallel_for) o mueva thread::scope fuera del bucle."));
             }
 
-            // Regla: Bloque unsafe sin documentación de invariantes de seguridad
+            // Regla (SUG-076): Bloque unsafe sin documentación de invariantes (Warning en tests, Security bloqueante en prod)
             if trimmed.starts_with("unsafe {") || trimmed.starts_with("unsafe fn") {
                 let mut has_safety_doc = false;
                 if idx > 0 {
@@ -202,6 +232,11 @@ impl RustLinter {
                     }
                 }
                 if !has_safety_doc {
+                    let sev = if in_test {
+                        DiagnosticSeverity::Warning
+                    } else {
+                        DiagnosticSeverity::Security
+                    };
                     diags.push(UnifiedDiagnostic::new(
                         "rust",
                         "RUST_UNDOCUMENTED_UNSAFE",
@@ -209,7 +244,7 @@ impl RustLinter {
                         line_num,
                         1,
                         "Bloque 'unsafe' carece de comentario formal de contrato '// SAFETY:' que garantice los invariantes de memoria.",
-                        DiagnosticSeverity::Security
+                        sev
                     ).with_suggestion("Documente los invariantes de seguridad antes del bloque unsafe con '// SAFETY: ...'"));
                 }
             }
@@ -2389,6 +2424,31 @@ fn prod_inline(x: f64) -> f64 {
         assert!(!diags.iter().any(|d| d.code == "RUST_FFI_UNCHECKED_SLICE_LEN_MUL"));
         assert!(!diags.iter().any(|d| d.code == "RUST_FFI_WIN32_COM_LEAK"));
     }
+
+    #[test]
+    fn sug074_075_076_clones_o1_callbacks_ui_y_unsafe_en_tests() {
+        let src = r#"
+        fn build_ui(shared: Arc<String>, items: &[&str]) {
+            for hex in items {
+                let _s = shared.clone();
+                let _btn = div().on_click(move |_| {
+                    let _owned = hex.to_string();
+                });
+            }
+        }
+        #[cfg(test)]
+        mod tests {
+            fn cleanup(h: isize) {
+                unsafe { let _ = DestroyWindow(h); }
+            }
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("ui_test.rs"), src);
+        assert!(!diags.iter().any(|d| d.code == "RUST_HOT_PATH_CLONE"));
+        assert!(!diags.iter().any(|d| d.code == "RUST_HOT_PATH_HEAP_ALLOC"));
+        let unsafe_diag = diags.iter().find(|d| d.code == "RUST_UNDOCUMENTED_UNSAFE");
+        assert!(matches!(unsafe_diag.map(|d| &d.severity), Some(DiagnosticSeverity::Warning)));
+    }
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -3075,4 +3135,49 @@ fn has_binary_multiplication(expr: &str) -> bool {
         }
     }
     false
+}
+
+/// SUG-074/075: Identifica líneas que abren un callback de evento UI diferido (no corre por iteración del bucle).
+fn is_ui_event_callback_line(trimmed: &str) -> bool {
+    trimmed.contains(".on_click(")
+        || trimmed.contains(".on_mouse_down(")
+        || trimmed.contains(".on_mouse_up(")
+        || trimmed.contains(".on_hover(")
+        || trimmed.contains(".tooltip(")
+}
+
+/// SUG-074: Identifica clones O(1) de tipos ref-counted (Arc, Rc, Weak, SharedString, Entity, ScrollHandle).
+fn is_cheap_refcount_clone(trimmed: &str, content: &str) -> bool {
+    if trimmed.contains("Arc::clone(")
+        || trimmed.contains("Rc::clone(")
+        || trimmed.contains("Weak::clone(")
+    {
+        return true;
+    }
+    let Some(pos) = trimmed.find(".clone()") else {
+        return false;
+    };
+    let bytes = trimmed.as_bytes();
+    let mut start = pos;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let ident = &trimmed[start..pos];
+    if ident.len() < 2 {
+        return false;
+    }
+    const CHEAP_TYPES: &[&str] = &[
+        "Arc<",
+        "Rc<",
+        "Weak<",
+        "SharedString",
+        "ScrollHandle",
+        "Entity<",
+        "WeakEntity<",
+    ];
+    CHEAP_TYPES.iter().any(|ty| {
+        content.contains(&format!("{ident}: {ty}"))
+            || content.contains(&format!("{ident}: &{ty}"))
+            || content.contains(&format!("{ident} = {ty}"))
+    })
 }

@@ -370,3 +370,83 @@ Estados válidos: `PENDIENTE` | `ACEPTADA` | `IMPLEMENTADA` | `DESCARTADA`
 - **Fecha:** 2026-12-25 22:14 | **Categoría:** `false_positive` | **Regla:** `RUST_FFI_UNCHECKED_SLICE_LEN_MUL` | **Contexto:** `JDK-Files / sysstatus/wifi.rs & pkgverbs.rs (Rust/FFI)`
 - **Detalle / Propuesta:** En `crates/rf-win/src/sysstatus/wifi.rs` líneas 227, 243 y 314, la regla `RUST_FFI_UNCHECKED_SLICE_LEN_MUL` disparó sobre `std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize)`. No existe ninguna multiplicación aritmética en el argumento de longitud: el carácter `*` detectado por el patrón es el operador unario de desreferencia `(*list)`. Además, `RUST_FFI_WIN32_COM_LEAK` en `pkgverbs.rs:707` reportó un `CoInitializeEx` dentro de un `#[test] #[ignore]` manual. Mejora propuesta: (1) distinguir `*` multiplicación binaria (`expr * expr`) de `(*ptr)` desreferencia unaria en el segundo argumento de `from_raw_parts`; (2) reducir severidad o ignorar `RUST_FFI_WIN32_COM_LEAK` dentro de bloques `#[cfg(test)]`.
 
+### [SUG-074] Excluir clones O(1) de Arc/Rc/SharedString/ScrollHandle en bucles declarativos UI de RUST_HOT_PATH_CLONE
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `false_positive` | **Regla:** `RUST_HOT_PATH_CLONE` | **Contexto:** `JDK-Files / workspace.rs, radial_menu.rs, fluent_menu.rs (Rust/GPUI)`
+- **Detalle / Propuesta:** En bucles de construcción de UI de GPUI (ej. `workspace.rs:9308,9347`, `radial_menu.rs:303,309,949`, `fluent_menu.rs:1330,1332`), `RUST_HOT_PATH_CLONE` dispara sobre `.clone()` de tipos ref-counted O(1) (`Arc`, `Rc`, `SharedString`, `ScrollHandle`, `Entity`, `WeakEntity`) necesarios para capturar datos en closures `on_click` dentro de `fn render` (<= 36 ítems). Mejora propuesta: excluir tipos ref-counted baratos conocidos (o detectar `.clone()` de variables usadas únicamente en closures de eventos UI) y reducir ruido dentro de `impl Render` sobre colecciones pequeñas.
+
+### [SUG-075] No marcar heap alloc dentro de closures on_click ni en bucles sobre slices const pequeños en UI
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `false_positive` | **Regla:** `RUST_HOT_PATH_HEAP_ALLOC` | **Contexto:** `JDK-Files / radial_settings_ui.rs:515,548 (Rust/GPUI)`
+- **Detalle / Propuesta:** En `radial_settings_ui.rs:515,548`, `RUST_HOT_PATH_HEAP_ALLOC` reportó `format!("{v}")` y `hex_str.to_string()` dentro de bucles sobre arrays `const` de 4 presets y 10 swatches de color; además `hex_str.to_string()` está dentro de un closure `.on_click(move |_, _, cx| ...)` que NO se ejecuta por iteración del bucle sino solo cuando el usuario hace clic. Mejora propuesta: ignorar asignaciones dentro de closures de callbacks UI (`on_click`, `on_mouse_down`, `tooltip`) y no marcar como hot path bucles sobre slices `const` cortos (<= 16 elementos) en funciones de vista/configuración.
+
+### [SUG-076] Rebajar RUST_UNDOCUMENTED_UNSAFE a Warning dentro de #[cfg(test)] manteniendo FAIL en producción
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `false_positive` | **Regla:** `RUST_UNDOCUMENTED_UNSAFE` | **Contexto:** `JDK-Files / crates/rf-win/src/dock/island.rs:512 (Rust tests)`
+- **Detalle / Propuesta:** En `crates/rf-win/src/dock/island.rs:512`, un `unsafe { let _ = DestroyWindow(h1); }` dentro de `#[cfg(test)] mod tests` disparó `LINT:FAIL|S=1` (`RUST_UNDOCUMENTED_UNSAFE`), igualando la severidad bloqueante de producción. Mejora propuesta: mantener `Security/FAIL` estricto en código de producción, pero rebajar a `Warning` (o hacer opt-in con `--strict-tests`) los bloques `unsafe` de limpieza de recursos dentro de `#[cfg(test)]`.
+
+### [SUG-077] Ajustar presupuesto ciclomático/longitud para builders declarativos UI (.when / vec.push(card))
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `false_positive` | **Regla:** `COMPLEXITY_HIGH_CYCLOMATIC` | **Contexto:** `JDK-Files / radial_menu.rs & radial_settings_ui.rs (Rust/GPUI)`
+- **Detalle / Propuesta:** En `radial_menu.rs::render` (44 > 36) y `radial_settings_ui.rs::push_cards` (190 > 160), el código declarativo secuencial de construcción de UI (`.when(...)`, `.when_some(...)`, `v.push(card(...))`) infla artificialmente las métricas ciclomáticas y de longitud de God Function aunque la complejidad cognitiva real es plana y lineal. Mejora propuesta: ponderar menor costo ciclomático a encadenamientos declarativos `.when()`/`.when_some()` sin anidamiento y a secuencias lineales de `vec.push(card(...))` en funciones de vista UI.
+
+### [SUG-078] Detectar SetWindowPos en bucle sobre múltiples ventanas sin BeginDeferWindowPos/EndDeferWindowPos
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `new_rule` | **Regla:** `RUST_WIN32_SETPOS_IN_LOOP_WITHOUT_DEFER` | **Contexto:** `JDK-Files / crates/rf-win/src/dock/island.rs & host.rs (Rust/Win32)`
+- **Detalle / Propuesta:** En `crates/rf-app/src/dock/host.rs` (`slide_tuck` y `apply_layout`), mover varias ventanas Win32 (`left`, `middle`, `right` del dock) con llamadas individuales a `SetWindowPos` dentro de un bucle `for` hacía que DWM compusiera cada ventana en ciclos distintos, provocando saltos visibles y desfase entre islas. Al migrar a `BeginDeferWindowPos` + `DeferWindowPos` + `EndDeferWindowPos` (`island::place_batch`), las 3 ventanas se movieron en una sola transacción atómica VSync. Mejora propuesta: detectar llamadas a `SetWindowPos` dentro de bucles `for`/`while` sobre colecciones de HWNDs sin `BeginDeferWindowPos` y sugerir posicionamiento por lote atómico.
+
+### [SUG-079] Detectar SetWindowPos(SWP_FRAMECHANGED)/SendMessageW síncrono dentro de open_window_sync (re-entrancia RefCell)
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `new_rule` | **Regla:** `RUST_GPUI_REENTRANT_WIN32_IN_OPEN_WINDOW` | **Contexto:** `JDK-Files / crates/rf-app/src/radial_menu.rs (Rust/GPUI/Win32)`
+- **Detalle / Propuesta:** En `radial_menu.rs`, llamar `SetWindowPos(hwnd, ..., SWP_FRAMECHANGED)` síncronamente dentro del closure de `cx.open_window_sync(...)` disparó `WM_MOVE`/`WM_SIZE` re-entrante contra el `App` de GPUI, causando error en runtime `gpui::window ERROR: RefCell already borrowed`. La solución fue envolver la llamada en `cx.defer(move |_| ...)`. Mejora propuesta: detectar llamadas Win32 que envían mensajes síncronos (`SetWindowPos` con `SWP_FRAMECHANGED`, `SendMessageW`, `MoveWindow`, `ShowWindow`) dentro de closures de `open_window` / `open_window_sync` / `update_window` sin diferir con `cx.defer`.
+
+### [SUG-080] Detectar cx.global::<T>() sin inicialización garantizada en módulos multi-binario (panic en runtime)
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `new_rule` | **Regla:** `RUST_GPUI_UNCHECKED_GLOBAL_PANIC` | **Contexto:** `JDK-Files / crates/rf-app/src/look/mod.rs (Rust/GPUI)`
+- **Detalle / Propuesta:** En `crates/rf-app/src/look/mod.rs`, `ctx_menu.rs` invocó `LookManager::show` desde `rustyfiles.exe`, donde `cx.global::<LookSettings>()` causó panic y cierre inmediato de toda la aplicación (`no state of type LookSettings exists`) porque solo `directlook.exe` lo inicializaba. Mejora propuesta: detectar llamadas a `cx.global::<T>()` / `cx.global_mut::<T>()` en módulos compartidos multi-binario o handlers de menú/preview cuando `T` no se inicializa en el entrypoint de todos los binarios del crate, sugiriendo `cx.try_global::<T>()` o un accessor lazy `get(cx)` con inicialización `Default`.
+
+### [SUG-081] Detectar indexación por literales mágicos en arrays heterogéneos de columnas/métricas ([f32; N])
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:25 | **Categoría:** `new_rule` | **Regla:** `RUST_MAGIC_COLUMN_INDEX_ACCESS` | **Contexto:** `JDK-Files / crates/rf-app/src/folder_view.rs:9803 (Rust)`
+- **Detalle / Propuesta:** En `folder_view.rs:9803`, se escribió `let avail_px = (cw[0] - 32.0)` asumiendo que el índice `0` del array `[f32; 12]` era la columna Nombre, cuando en realidad `cw[0]` era `Modified` (~130 px) y la columna Nombre venía de `self.name_now(cx)`. Resultado: todos los nombres se recortaban con `…` aunque sobraban 800 px. Mejora propuesta: advertir cuando un array posicional de tamaño >= 4 (`[f32; N]` o `[u16; N]`) que representa campos heterogéneos (columnas, métricas) se indexa con literales numéricos mágicos (`arr[0]`, `arr[5]`) fuera de su tabla de mapeo en lugar de constantes o un `enum` tipado.
+
+### [SUG-082] Detectar texto/íconos white() fijos sobre overlays transparentes o sin contraste derivado de la luminancia del fondo
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `new_rule` | **Regla:** `RUST_UI_CONTRAST_WHITE_ON_TRANSPARENT` | **Contexto:** `JDK-Files / radial_menu.rs & dock/notif_banner.rs (Rust/GPUI)`
+- **Detalle / Propuesta:** Dos bugs reales de contraste en JDK-Files: (1) `notif_banner.rs` elegía texto/íconos según el tema global y no según la luminancia real de la tarjeta (`bg.l < 0.50`), dejando notificaciones ilegibles; (2) `radial_menu.rs` pintaba íconos flotantes en `white()` sobre `WindowBackgroundAppearance::Transparent` sin disco de fondo, volviéndolos invisibles sobre nombres de archivo blancos. Mejora propuesta: detectar `white()` / `rgb(0xFFFFFF)` / `hsla(_, _, >0.9, _)` hardcoded como `text_color` en overlays `Transparent` sin fondo o tarjetas sin derivación de contraste por luminancia del fondo real.
+
+### [SUG-083] Detectar asimetría de alturas (.h/.min_h) entre estado colapsado (rail) y expandido que causa saltos verticales en hover
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `new_rule` | **Regla:** `RUST_UI_COLLAPSED_EXPANDED_HEIGHT_DRIFT` | **Contexto:** `JDK-Files / crates/rf-app/src/workspace.rs (Rust/GPUI)`
+- **Detalle / Propuesta:** En `workspace.rs::render_sidebar`, la barra colapsada (`rail == true`) tenía 3 asimetrías verticales respecto a la vista expandida (`rail == false`): un botón extra encima de `Inicio` (+30 px), filas de `36 px` vs `32 px` (-4 px × 15 filas), y cabeceras de `17 px` vs `32 px`. Al acercar el mouse al rail y expandirse el panel, los íconos saltaban 2–3 posiciones verticales. Mejora propuesta: detectar en funciones `render_*` con flags de colapso (`rail`, `collapsed`, `mini`) cuando la altura `.h(...)`/`.min_h(...)` o el número de hijos previos cambia según ese flag, alertando de layout shift vertical al expandir.
+
+### [SUG-084] Advertir lectura de ScrollHandle::max_offset().y sin fallback de primer frame (valor 0.0 antes del layout)
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `new_rule` | **Regla:** `RUST_GPUI_SCROLL_MAX_OFFSET_FIRST_FRAME` | **Contexto:** `JDK-Files / crates/rf-app/src/fluent_menu.rs (Rust/GPUI)`
+- **Detalle / Propuesta:** En `fluent_menu.rs` (y otras listas GPUI), en el primer frame de renderizado antes del primer pass de layout, `scroll_handle.max_offset().y` devuelve `0.0`. Si la lógica de indicadores de scroll (flechas arriba/abajo, sombras de overflow) depende únicamente de `offset < max_offset`, los indicadores desaparecen en el frame inicial. Mejora propuesta: detectar lecturas de `.max_offset().y` en `render*` sin manejo del caso `<= 0.0` o sin fallback estimado de altura de contenido (`full - cap`).
+
+### [SUG-085] Detectar pre-compilación mismatch Div vs Stateful<Div> en early returns de fn render -> impl IntoElement
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `polyglot_rust_go` | **Regla:** `RUST_GPUI_EARLY_RETURN_INTO_ELEMENT_MISMATCH` | **Contexto:** `JDK-Files / crates/rf-app/src/radial_menu.rs:804 (Rust/GPUI)`
+- **Detalle / Propuesta:** En `radial_menu.rs:804`, un early return `return div().size_full();` (`Div`) combinado con un retorno final `div().id("...").size_full()` (`Stateful<Div>`) dentro de `fn render(...) -> impl IntoElement` rompió la compilación `E0308` tras varios minutos de build. Mejora propuesta: añadir un chequeo estático ultrarrápido (<5 ms) para funciones Rust con retorno `-> impl IntoElement` que detecte early returns `return div()` sin `.id(...)` mezclados con retorno final `.id(...)` (o sin `.into_any_element()`), atrapando el mismatch antes de invocar `cargo build`.
+
+### [SUG-086] Validación cross-file de campos de struct Settings contra tablas FIELD_NAMES/FIELDS_ON de reset
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `data_contracts` | **Regla:** `RUST_SETTINGS_SCHEMA_RESET_DRIFT` | **Contexto:** `JDK-Files / settings.rs <-> settings_reset.rs (Rust)`
+- **Detalle / Propuesta:** En proyectos Rust con `struct Settings` y una tabla hermana de reset/metadatos (`settings_reset.rs` con `FIELD_NAMES` / `FIELDS_ON`), añadir un campo público en `Settings` y olvidarlo en la tabla de reset rompe silenciosamente el botón «Restablecer sección» o los tests de completitud. Mejora propuesta: regla cross-file de contrato de esquema que detecte structs `Settings`/`Config` acompañados de listas `FIELD_NAMES`/`FIELDS_ON` en el mismo crate y reporte de inmediato campos faltantes o huérfanos.
+
+### [SUG-087] Detectar escrituras directas en claves de registro propiedad de SYSTEM/TrustedInstaller en scripts PowerShell
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `devops_sql_py` | **Regla:** `PS_SYSTEM_PROTECTED_REGISTRY_WRITE` | **Contexto:** `JDK-Files / aplicar_optimizacion_sistema.ps1 (PowerShell/Windows)`
+- **Detalle / Propuesta:** En `aplicar_optimizacion_sistema.ps1`, escribir directamente con `Set-ItemProperty` en `HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes` falló con `Access denied` incluso ejecutando PowerShell como Administrador, porque esas claves pertenecen a `NT AUTHORITY\SYSTEM`. Mejora propuesta: en el analizador PowerShell/Batch de `asmlint`, detectar `Set-ItemProperty`/`New-ItemProperty`/`reg add` apuntando a subárboles propiedad de SYSTEM/TrustedInstaller (`...\Power\User\PowerSchemes`, `...\Services\TrustedInstaller`, `SAM`, `SECURITY`) y recomendar usar la CLI soportada (`powercfg`) o una tarea programada bajo `NT AUTHORITY\SYSTEM`.
+
+### [SUG-088] Detectar overdraw de cola en animaciones D3D11/overlays sin culling temprano por alpha < eps
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `new_rule` | **Regla:** `RUST_D3D11_ANIMATION_TAIL_OVERDRAW` | **Contexto:** `JDK-Files / crates/rf-win/src/dock/shatter.rs & shatter_mesh.rs (Rust/D3D11)`
+- **Detalle / Propuesta:** En `shatter.rs` y `shatter_mesh.rs`, las animaciones Direct3D 11 / DirectComposition seguían mapeando buffers, llamando `Draw` + `Present` + `DwmFlush` durante los últimos frames casi invisibles (`alpha < 0.015`), consumiendo GPU/CPU innecesariamente al cerrar ventanas. Mejora propuesta: detectar loops de renderizado de efectos/overlays con `alpha` decreciente en función del tiempo que llaman `Present`/`Draw` sin umbral de corte temprano (`if alpha < eps`) ni eliminación temprana cuando el buffer de vértices queda vacío.
+
+### [SUG-089] Detectar rellenos con alpha >= 0.72 sobre ventanas Acrylic/Mica/Blurred que anulan la transparencia real
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-26 19:26 | **Categoría:** `new_rule` | **Regla:** `RUST_TRANSLUCENT_SURFACE_OPAQUE_FILL_OVERRIDE` | **Contexto:** `JDK-Files / crates/rf-app/src/theme.rs::popup_fill (Rust/GPUI/DWM)`
+- **Detalle / Propuesta:** En `crates/rf-app/src/theme.rs::popup_fill`, un relleno `hsla(..., 0.80)` pintado sobre ventanas con `WindowBackgroundAppearance::Blurred` / `Acrylic` / `Mica` / `PopupGlass` hacía que todos los menús contextuales y desplegables se vieran completamente sólidos/opacos anulando el material traslúcido de Windows. Al bajarlo a `0.36–0.52`, la transparencia real volvió a funcionar. Mejora propuesta: detectar rellenos de fondo con `alpha >= 0.72` aplicados sobre superficies `Blurred`/`Acrylic`/`Mica`/`Glass` y advertir que anulan el efecto de transparencia del compositor.
+

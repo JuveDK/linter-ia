@@ -13,7 +13,7 @@ const MAX_CYCLOMATIC_WARN: usize = 18;
 const MAX_CYCLOMATIC_HIGH: usize = 30;
 const MAX_NESTING_WARN: usize = 5;
 const MAX_EXEC_LINES_WARN: usize = 160;
-const MAX_CYCLOMATIC_UI_DECLARATIVE: usize = 36;
+const MAX_CYCLOMATIC_UI_DECLARATIVE: usize = 48;
 const MAX_NESTING_UI_DECLARATIVE: usize = 7;
 const MAX_EXEC_LINES_UI_DECLARATIVE: usize = 320;
 
@@ -223,7 +223,10 @@ fn collect_brace_lang_metrics(clean_lines: &[String], lang: BraceLang) -> Vec<Fu
         if let Some(ref mut m) = active_fn {
             if lang == BraceLang::Rust
                 && !m.is_declarative_ui
-                && matches!(m.name.as_str(), "render" | "view")
+                && (m.name == "render"
+                    || m.name == "view"
+                    || m.name.starts_with("render_")
+                    || m.name.starts_with("push_"))
                 && (trimmed.contains(".child(")
                     || trimmed.contains(".children(")
                     || trimmed.contains(".when(")
