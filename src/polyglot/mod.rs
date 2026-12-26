@@ -1,6 +1,7 @@
 pub mod diagnostic;
 pub mod config;
 pub mod rust_engine;
+pub mod rust_perf_win32_rules;
 pub mod go_engine;
 pub mod js_engine;
 pub mod security_engine;

@@ -56,6 +56,7 @@ impl RustLinter {
         Self::audit_win32_com_ffi_lifecycle(path, content, &mut diagnostics);
         Self::audit_unsafe_slice_and_ptr_ub(path, content, &mut diagnostics);
         Self::audit_indirect_thread_scope_in_loops(path, content, &mut diagnostics);
+        crate::polyglot::rust_perf_win32_rules::audit_rust_perf_and_win32(path, content, &mut diagnostics);
         diagnostics
     }
 
@@ -71,6 +72,8 @@ impl RustLinter {
         let mut pending_loop = false;
         let mut pending_test_attr = false;
         let mut test_scope_depth: Option<usize> = None;
+        let mut pending_once_init = false;
+        let mut once_init_depth: Option<usize> = None;
 
         for (idx, clean_line) in clean_lines.iter().enumerate() {
             let line_num = (idx + 1) as u32;
@@ -78,6 +81,12 @@ impl RustLinter {
 
             if trimmed.contains("#[cfg(test)]") || trimmed.contains("#[test]") {
                 pending_test_attr = true;
+            }
+            if trimmed.contains(".get_or_init(")
+                || trimmed.contains("LazyLock::new(")
+                || trimmed.contains(".call_once(")
+            {
+                pending_once_init = true;
             }
 
             if trimmed.starts_with("for ")
@@ -104,6 +113,12 @@ impl RustLinter {
                             }
                             pending_test_attr = false;
                         }
+                        if pending_once_init {
+                            if once_init_depth.is_none() {
+                                once_init_depth = Some(current_brace_depth);
+                            }
+                            pending_once_init = false;
+                        }
                     }
                     '}' => {
                         if let Some(&depth) = loop_stack.last()
@@ -114,6 +129,11 @@ impl RustLinter {
                             && current_brace_depth <= td {
                                 test_scope_depth = None;
                             }
+                        if let Some(od) = once_init_depth
+                            && current_brace_depth <= od
+                        {
+                            once_init_depth = None;
+                        }
                         current_brace_depth = current_brace_depth.saturating_sub(1);
                     }
                     _ => {}
@@ -123,9 +143,13 @@ impl RustLinter {
             if pending_test_attr && opens_seen == 0 && trimmed.ends_with(';') {
                 pending_test_attr = false;
             }
+            if pending_once_init && opens_seen == 0 && trimmed.ends_with(';') {
+                pending_once_init = false;
+            }
 
             let in_loop = !loop_stack.is_empty();
             let in_test = test_scope_depth.is_some();
+            let in_once_init = once_init_depth.is_some();
 
             // Regla: .clone() innecesario dentro de bucle caliente
             if in_loop && !is_cold_file && trimmed.contains(".clone()") {
@@ -153,8 +177,8 @@ impl RustLinter {
                 ).with_suggestion("Reutilice un buffer preasignado con String::clear() fuera del bucle."));
             }
 
-            // Regla (SUG-003): thread::scope o thread::spawn dentro de bucle caliente
-            if in_loop && !in_test && !is_cold_file && Self::contains_thread_spawn_in_loop(trimmed) {
+            // Regla (SUG-003 & SUG-059): thread::scope o thread::spawn dentro de bucle caliente (exime OnceLock/LazyLock)
+            if in_loop && !in_test && !is_cold_file && !in_once_init && Self::contains_thread_spawn_in_loop(trimmed) {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_HOT_LOOP_THREAD_SCOPE",
@@ -1748,8 +1772,7 @@ impl RustLinter {
                 if sync_closure_depth.is_none()
                     && !trimmed.contains("spawn_blocking")
                     && !trimmed.contains("thread::spawn")
-                    && trimmed.contains(".lock()")
-                    && trimmed.contains('=')
+                    && is_mutex_guard_bound(trimmed)
                 {
                     mutex_lock_depth = Some(brace_depth);
                 }
@@ -2322,6 +2345,50 @@ fn prod_inline(x: f64) -> f64 {
         let bad_diags = RustLinter::lint_silicon_only(Path::new("async_bad.rs"), bad);
         assert!(bad_diags.iter().any(|d| d.code == "RUST_MUTEX_ACROSS_AWAIT"));
     }
+
+    #[test]
+    fn sug059_exime_guard_temporal_y_oncelock_worker_pool() {
+        let sftp = r#"
+        async fn connect(target: String) {
+            let typed = passwords().lock().unwrap().remove(&target);
+            let _ = typed;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("sftp.rs"), sftp);
+        assert!(!diags.iter().any(|d| d.code == "RUST_MUTEX_ACROSS_AWAIT"));
+
+        let pool = r#"
+        fn init_pool() {
+            POOL.get_or_init(|| {
+                for _ in 0..4 {
+                    std::thread::spawn(|| {});
+                }
+            });
+        }
+        "#;
+        let pool_diags = RustLinter::lint_silicon_only(Path::new("foldersize.rs"), pool);
+        assert!(!pool_diags.iter().any(|d| d.code == "RUST_HOT_LOOP_THREAD_SCOPE"));
+    }
+
+    #[test]
+    fn sug073_ignora_deref_unario_en_from_raw_parts_y_com_en_tests() {
+        let wifi = r#"
+        fn list_ifaces(list: *const WLAN_LIST) -> &[WLAN_INFO] {
+            // SAFETY: puntero válido de Win32
+            unsafe {
+                std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize)
+            }
+        }
+        #[test]
+        fn manual_com_test() {
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        }
+        "#;
+        let diags = RustLinter::lint_silicon_only(Path::new("wifi.rs"), wifi);
+        assert!(!diags.iter().any(|d| d.code == "RUST_FFI_UNCHECKED_SLICE_LEN_MUL"));
+        assert!(!diags.iter().any(|d| d.code == "RUST_FFI_WIN32_COM_LEAK"));
+    }
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -2396,15 +2463,38 @@ impl RustLinter {
         }
     }
 
-    /// SUG-029: Auditor FFI Win32/COM (transmute sin `.is_null()` y handles sin liberación).
+    /// SUG-029 & SUG-073: Auditor FFI Win32/COM (transmute sin `.is_null()` y handles sin liberación; excluye COM_LEAK en tests).
     fn audit_win32_com_ffi_lifecycle(path: &Path, content: &str, diags: &mut Vec<UnifiedDiagnostic>) {
         let lines = Self::sanitize_rust_lines(content);
         let clean_joined = lines.join("\n");
         let has_free_library = clean_joined.contains("FreeLibrary");
         let has_co_uninit = clean_joined.contains("CoUninitialize");
+        let mut in_test_scope = false;
+        let mut pending_test = false;
+        let mut test_depth: Option<usize> = None;
+        let mut depth: usize = 0;
 
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
+            if trimmed.contains("#[cfg(test)]") {
+                in_test_scope = true;
+            } else if trimmed.contains("#[test]") {
+                pending_test = true;
+            }
+            for ch in line.chars() {
+                if ch == '{' {
+                    depth += 1;
+                    if pending_test && test_depth.is_none() {
+                        test_depth = Some(depth);
+                        pending_test = false;
+                    }
+                } else if ch == '}' {
+                    if test_depth == Some(depth) {
+                        test_depth = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+            }
             if trimmed.starts_with("//") {
                 continue;
             }
@@ -2419,7 +2509,11 @@ impl RustLinter {
                     DiagnosticSeverity::Warning,
                 ));
             }
-            if (line.contains("CoInitializeEx(") || line.contains("CoInitialize(")) && !has_co_uninit {
+            if !in_test_scope
+                && test_depth.is_none()
+                && (line.contains("CoInitializeEx(") || line.contains("CoInitialize("))
+                && !has_co_uninit
+            {
                 diags.push(UnifiedDiagnostic::new(
                     "rust",
                     "RUST_FFI_WIN32_COM_LEAK",
@@ -2650,7 +2744,7 @@ impl RustLinter {
         let Some(len_expr) = extract_second_call_arg(after) else {
             return;
         };
-        if !len_expr.contains('*')
+        if !has_binary_multiplication(len_expr)
             || len_expr.contains("checked_mul")
             || len_expr.contains("saturating_mul")
         {
@@ -2925,6 +3019,60 @@ fn is_direct_byte_ptr_cast(line: &str, cast_pat: &str) -> bool {
             return true;
         }
         search = abs + cast_pat.len();
+    }
+    false
+}
+
+/// SUG-059: Determina si una línea vincula un `MutexGuard` en una variable (no temporal de 1 línea).
+fn is_mutex_guard_bound(trimmed: &str) -> bool {
+    if !trimmed.contains('=') {
+        return false;
+    }
+    let Some(pos) = trimmed.find(".lock()") else {
+        return false;
+    };
+    let mut rest = trimmed[pos + ".lock()".len()..].trim_start();
+    // Consumir wrappers de Result/Option sobre el guard (`.unwrap()`, `.expect(...)`, `.ok()`, `?`)
+    loop {
+        if let Some(r) = rest.strip_prefix(".unwrap()") {
+            rest = r.trim_start();
+        } else if let Some(r) = rest.strip_prefix(".ok()") {
+            rest = r.trim_start();
+        } else if let Some(r) = rest.strip_prefix('?') {
+            rest = r.trim_start();
+        } else if let Some(r) = rest.strip_prefix(".expect(") {
+            let Some(end) = r.find(')') else { break };
+            rest = r[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    // Si continúa con `.metodo(...)` o `[idx]`, el MutexGuard es temporal y se libera al `;`
+    !(rest.starts_with('.') || rest.starts_with('['))
+}
+
+/// SUG-073: Distingue multiplicación binaria (`a * b`) de desreferencia unaria (`*ptr`) o puntero (`*const`/`*mut`).
+fn has_binary_multiplication(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'*' {
+            continue;
+        }
+        let after = expr[i + 1..].trim_start();
+        if after.starts_with("const ") || after.starts_with("mut ") {
+            continue;
+        }
+        let mut p = i;
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p == 0 {
+            continue;
+        }
+        let prev = bytes[p - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b')' || prev == b']' {
+            return true;
+        }
     }
     false
 }

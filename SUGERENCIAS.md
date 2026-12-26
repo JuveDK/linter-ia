@@ -275,3 +275,98 @@ Estados válidos: `PENDIENTE` | `ACEPTADA` | `IMPLEMENTADA` | `DESCARTADA`
 - **Fecha:** 2026-12-25 11:55 | **Categoría:** `false_positive` | **Regla:** `RUST_MUTEX_ACROSS_AWAIT` | **Contexto:** `OMP-JDK / crates/omp-herramientas/src/lib.rs:4022-4036 (Rust)`
 - **Detalle / Propuesta:** En una `async fn`, cuando `.lock()` de `std::sync::Mutex` se adquiere y se suelta completamente dentro de un closure síncrono pasado a `tokio::task::spawn_blocking(move || { let mut guard = mutex.lock()...; ... }).await`, la regla `RUST_MUTEX_ACROSS_AWAIT` dispara un falso positivo porque ve `.lock()` y el `.await` externo de `spawn_blocking` en la misma función `async`. Propuesta: delimitar el análisis de `RUST_MUTEX_ACROSS_AWAIT` al ámbito léxico de llaves `{ ... }` del closure/bloque donde vive el guard, ignorando `.await` fuera del closure síncrono de `spawn_blocking` / `thread::spawn`.
 
+### [SUG-055] Detectar polling de alta frecuencia (<100 ms) con APIs pesadas Win32/GDI/GPU en bucles de fondo
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:12 | **Categoría:** `new_rule` | **Regla:** `RUST_HIGH_FREQ_POLL_HEAVY_WIN32` | **Contexto:** `JDK-Files / crates/rf-win/src/dock/shatter.rs (Rust)`
+- **Detalle / Propuesta:** Detecta bucles (`loop` / `while`) con `thread::sleep(Duration::from_millis(<100))` o timers `<100ms` que invocan APIs Win32/DWM/GDI/GPU costosas en reposo (`BitBlt` con `CAPTUREBLT`, `UpdateSubresource`, `EnumWindows`, `CreateToolhelp32Snapshot`, `DwmGetWindowAttribute`). En JDK-Files (`crates/rf-win/src/dock/shatter.rs`), `BitBlt` + `UpdateSubresource` cada 45 ms + `EnumWindows` cada 65 ms + `sleep(16ms)` quemaba 18.2% de un núcleo CPU en reposo (25 s en 2.5 min) y ~183 MB/s de subida GPU innecesaria. Mejora propuesta: alertar cuando un bucle de fondo combine intervalos <100 ms con estas llamadas, sugiriendo espera dirigida por eventos (`recv_timeout` / `MsgWaitForMultipleObjects`), cadencia idle >=200 ms y subida GPU diferida solo al evento real.
+
+### [SUG-056] Detectar asignaciones de heap (.to_lowercase/.to_string/format!) dentro de comparadores sort_by
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:12 | **Categoría:** `new_rule` | **Regla:** `RUST_SORT_BY_ALLOCATING_KEY` | **Contexto:** `JDK-Files / settings_view.rs & lockers.rs (Rust)`
+- **Detalle / Propuesta:** Detecta `.sort_by(|a, b| ...)` o `.sort_unstable_by(|a, b| ...)` cuyo comparador realice asignaciones de heap en cada comparación (`.to_lowercase()`, `.to_uppercase()`, `.to_string()`, `format!()`, `.to_ascii_lowercase()`). Esto provoca O(N log N) asignaciones en heap en lugar de O(N). Ejemplo real encontrado en JDK-Files: `out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)))` en `settings_view.rs:4645` (lista completa de fuentes) y `lockers.rs:44,172`. Mejora propuesta: sugerir `.sort_by_cached_key(...)` o comparación case-insensitive sin allocaciones.
+
+### [SUG-057] Detectar re-parseo COM/WinRT o formateo+Mutex sin caché de estado previo dentro de bucles de polling
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:12 | **Categoría:** `new_rule` | **Regla:** `RUST_POLL_LOOP_UNCACHED_RPC_REPARSE` | **Contexto:** `JDK-Files / toasts/banner.rs & inputlang.rs (Rust)`
+- **Detalle / Propuesta:** Detecta bucles periódicos (polling con `recv_timeout`, `timer().await` o `thread::sleep`) que consultan colecciones o estados COM/WinRT (`GetNotificationsAsync`, `GetActiveProfile`, `WlanGetAvailableNetworkList`) y en cada iteración parsean/formatean todos los ítems o adquieren un `Mutex` global sin comparar primero el ID o estado crudo anterior. En JDK-Files: `toasts/banner.rs` ejecutaba ~10 llamadas COM por cada notificación vieja cada 1.2 s (578 ms CPU idle) y `inputlang.rs` ejecutaba `format!` + `Mutex::lock` cada 250 ms aunque el IME no cambiara. Mejora propuesta: emitir aviso de rendimiento cuando un bucle de polling invoque `format!`/parseo COM sobre toda la colección sin short-circuit por cambio de ID/valor.
+
+### [SUG-058] Detectar PeekMessageW + thread::sleep en bucles STA en lugar de MsgWaitForMultipleObjects
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:12 | **Categoría:** `new_rule` | **Regla:** `RUST_SLEEP_IN_STA_MESSAGE_LOOP` | **Contexto:** `JDK-Files / crates/rf-win/src/inputlang.rs (Rust)`
+- **Detalle / Propuesta:** Detecta hilos Win32 STA/COM que drenan mensajes con `while PeekMessageW(..., PM_REMOVE)` y luego duermen con `std::thread::sleep(...)` dentro de un bucle infinito. Esto añade latencia artificial al despacho de mensajes COM/Windows y genera wakeups periódicos ciegos. Ejemplo real: `crates/rf-win/src/inputlang.rs:365-378`. Mejora propuesta: sugerir `MsgWaitForMultipleObjects(None, false, timeout_ms, QS_ALLINPUT)` o `GetMessageW` para despertar instantáneamente ante mensajes sin consumir ciclos en reposo.
+
+### [SUG-059] Eximir MutexGuard temporal de una línea en RUST_MUTEX_ACROSS_AWAIT y worker pools en OnceLock::get_or_init
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:12 | **Categoría:** `false_positive` | **Regla:** `RUST_MUTEX_ACROSS_AWAIT` | **Contexto:** `JDK-Files / sftp.rs & foldersize.rs (Rust)`
+- **Detalle / Propuesta:** Dos refinamientos de precisión detectados en el SWE-sweep de JDK-Files: (1) `RUST_MUTEX_ACROSS_AWAIT` en `crates/rf-win/src/sftp.rs:271,287` reporta expresiones temporales de una sola línea como `let typed = passwords().lock().unwrap().remove(&target);` donde el `MutexGuard` temporal se destruye al finalizar el statement `;` ANTES del `.await` posterior — solo debería alertar si el `MutexGuard` se guarda en una variable que sigue viva al cruzar `.await`. (2) `RUST_HOT_LOOP_THREAD_SCOPE` en `crates/rf-win/src/foldersize.rs:219` reporta la inicialización de un worker pool (`for k in 0..n { thread::spawn(...) }`) dentro de `OnceLock::get_or_init` — debería eximir bucles encerrados en `OnceLock::get_or_init`, `LazyLock::new` u `Once::call_once` ya que se ejecutan una sola vez al inicio del proceso.
+
+### [SUG-060] Detectar allocaciones de heap (String/Vec/format!) dentro de callbacks EnumWindows/EnumChildWindows
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_ENUM_WINDOWS_HEAP_ALLOC` | **Contexto:** `JDK-Files / crates/rf-win/src/dock/shatter.rs (Rust/Win32)`
+- **Detalle / Propuesta:** Detecta `String::from_utf16_lossy`, `.to_string()`, `format!()` o `Vec::new()` dentro de callbacks `extern "system" fn` pasados a `EnumWindows`, `EnumChildWindows` o `EnumDisplayMonitors`. En Windows pueden existir 200-500 ventanas top-level; allocar en heap por ventana dentro de un enumerador periódico genera miles de allocaciones/seg y presión sobre L1/allocator. Mejora propuesta: recomendar buffers en stack (`[u16; 64]` + conversión UTF-16->ASCII en `[u8; 64]` sin heap) para filtrar clases/títulos antes de allocar.
+
+### [SUG-061] Detectar request_animation_frame()/window.refresh() incondicional dentro de render()
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_UNCONDITIONAL_RAF_LOOP` | **Contexto:** `JDK-Files / crates/rf-app (Rust/GPUI)`
+- **Detalle / Propuesta:** Detecta llamadas incondicionales a `window.request_animation_frame()`, `window.refresh()` o `ctx.request_repaint()` dentro de `fn render(...)` / `impl Render` sin una guarda condicional de animación activa o estado sucio (`if animating`, `if !settled`, etc.). Un `request_animation_frame` sin condición de parada convierte una UI retenida (GPUI/egui/winit) en un bucle continuo de 60-240 FPS quemando CPU y GPU en reposo absoluto.
+
+### [SUG-062] Detectar búsquedas lineales Vec::contains / .iter().any() anidadas en bucles (O(N*M))
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_VEC_CONTAINS_IN_LOOP` | **Contexto:** `JDK-Files / lockers.rs & banner.rs (Rust)`
+- **Detalle / Propuesta:** Detecta búsqueda lineal `vec.contains(...)` o `vec.iter().any(|x| x.id == ...)` dentro de un bucle `for`/`while` sobre otra colección sin cota pequeña constante (complejidad O(N*M) cuadrática). Ejemplos vistos en `lockers.rs` y `toasts/banner.rs` (`!ids.contains(&t.id)` dentro de `retain`). Mejora propuesta: sugerir `HashSet` (o `sort` + `dedup` / `binary_search`) cuando ambos lados son dinámicos.
+
+### [SUG-063] Detectar posibles fugas de handles GDI (GetDC/CreateCompatibleDC/CreateDIBSection) en retornos tempranos sin RAII
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_WIN32_GDI_HANDLE_LEAK_PATH` | **Contexto:** `JDK-Files / crates/rf-win (Rust/Win32 GDI)`
+- **Detalle / Propuesta:** Detecta adquisición de recursos GDI (`GetDC`, `CreateCompatibleDC`, `CreateDIBSection`, `CreateCompatibleBitmap`, `CreateSolidBrush`, `SelectObject`) en funciones con retornos tempranos (`?`, `return`) que no liberen el handle mediante un wrapper RAII (`impl Drop`) con `ReleaseDC`/`DeleteDC`/`DeleteObject`. Windows impone un límite estricto de 10,000 handles GDI por proceso; una fuga leve en un bucle de refresco corrompe todo el renderizado tras minutos u horas.
+
+### [SUG-064] Detectar subidas D3D11 UpdateSubresource de pantalla completa dentro de bucles en reposo
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_D3D11_FULLSCREEN_UPLOAD_IN_LOOP` | **Contexto:** `JDK-Files / crates/rf-win/src/dock/shatter.rs (Rust/D3D11)`
+- **Detalle / Propuesta:** Detecta `UpdateSubresource` o `Map(..., D3D11_MAP_WRITE_DISCARD)` sobre texturas full-screen (`GetSystemMetrics(SM_CXSCREEN)`) dentro de un bucle periódico en reposo, cuando el frame solo se consume esporádicamente o recortado (`CopySubresourceRegion`). En JDK-Files esto transfería ~183 MB/s continuos CPU->GPU en reposo y ocupaba 16 MB permanentes de VRAM. Sugerencia: mantener el ring en RAM (DIBSection) y crear `D3D11_USAGE_IMMUTABLE` con `D3D11_SUBRESOURCE_DATA` solo del rectángulo recortado bajo evento.
+
+### [SUG-065] Detectar descarte de eventos de FileWatcher SQLite/WAL basado únicamente en metadata().modified()/len() en NTFS
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_NTFS_METADATA_STAMP_ON_WAL` | **Contexto:** `JDK-Files / crates/rf-win/src/toasts/banner.rs (Rust/Windows NTFS)`
+- **Detalle / Propuesta:** Detecta lógica de watcher que descarta eventos de `ReadDirectoryChangesW` / `notify` sobre bases SQLite (`*.db`, `*.sqlite`, `wpndatabase.db`) comparando solo `fs::metadata().modified()` o `.len()`. En NTFS de Windows, SQLite en modo WAL (`-wal` abierto por servicios como `WpnUserService`) escribe datos sin actualizar inmediatamente los metadatos NTFS de fecha/tamaño, provocando pérdida silenciosa de eventos. Mejora propuesta: advertir que cambios WAL deben disparar lectura o usar fallback poll / lectura de cabecera WAL.
+
+### [SUG-066] Exigir guard RAII Drop emparejado para timeBeginPeriod/timeEndPeriod
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_HIGH_RES_TIMER_WITHOUT_RAII` | **Contexto:** `JDK-Files / crates/rf-win/src/dock/shatter.rs (Rust/WinMM)`
+- **Detalle / Propuesta:** Detecta `timeBeginPeriod(...)` invocado sin un guard RAII (`impl Drop` que llame a `timeEndPeriod` con el mismo valor) o invocado repetidamente dentro de un bucle. Si una función retorna por error o hace panic sin `timeEndPeriod`, el contador interno del multimedia timer de Windows queda desbalanceado durante toda la vida del proceso.
+
+### [SUG-067] Detectar I/O síncrono de disco/red o Command::output() dentro de render() y handlers de UI
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_UI_THREAD_SYNC_IO_OR_PROCESS` | **Contexto:** `JDK-Files / crates/rf-app (Rust/UI)`
+- **Detalle / Propuesta:** Detecta llamadas síncronas bloqueantes de disco, red o subprocesos (`std::fs::read*`, `std::fs::write`, `std::fs::read_dir`, `std::fs::metadata`, `Command::new(...).output()`, `TcpStream::connect`) directamente dentro de métodos `fn render(...)`, `fn paint(...)` o callbacks de eventos de UI GPUI/egui/iced (fuera de `background_spawn` / `thread::spawn`). Aunque compilan sin error, introducen micro-tirones (frame hitches) en discos ocupados o carpetas de red.
+
+### [SUG-068] Detectar HashSet/HashMap/Vec con solo insert/push sin eviction/retain en bucles residentes de larga duración
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_UNBOUNDED_DAEMON_CACHE_GROWTH` | **Contexto:** `JDK-Files / toasts/banner.rs & dock watchers (Rust)`
+- **Detalle / Propuesta:** Detecta colecciones de estado en hilos residentes (`HashSet`/`HashMap`/`Vec` en bucles infinitos de daemons/watchers como `seen: HashSet<u32>` o cachés de iconos/ventanas) donde solo existe `.insert(...)`/`.push(...)` sin `.retain(...)`, `.remove(...)`, límite de capacidad `MAX_*` o política LRU/eviction. En procesos residentes 24/7 (docks, shells, servicios), producen fugas silenciosas de memoria tras días de ejecución.
+
+### [SUG-069] Detectar IAsyncOperation::join()/get() bloqueantes de WinRT en hilo principal o bucles frecuentes sin backoff
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_WINRT_BLOCKING_JOIN_HOT_LOOP` | **Contexto:** `JDK-Files / crates/rf-win/src/toasts (Rust/WinRT)`
+- **Detalle / Propuesta:** Detecta invocaciones bloqueantes WinRT `.join()` / `.get()` sobre `IAsyncOperation` (ej. `GetNotificationsAsync().join()`, `RequestAccessAsync().get()`) dentro del hilo principal o en bucles frecuentes sin timeout ni detección de cuelgue. Si el servicio del sistema (`WpnUserService`, `ShellExperienceHost`) tarda o se congela, el hilo queda bloqueado indefinidamente. Sugerencia: aislar en hilo trabajador dedicado y aplicar backoff cuando falle o supere un umbral de latencia.
+
+### [SUG-070] Detectar bucles de reintento infinito con sleep fijo corto (<=500ms) sin backoff exponencial ni límite
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_RETRY_LOOP_WITHOUT_BACKOFF` | **Contexto:** `JDK-Files / crates/rf-win/src/sysstatus & watchers (Rust)`
+- **Detalle / Propuesta:** Detecta bucles de reintento (`loop { match op() { Err(_) => sleep(const), ... } }`) que reintentan indefinidamente con un intervalo fijo corto (<=500 ms) sin exponential backoff ni límite máximo de intentos ante errores persistentes (ej. hardware ausente, `ACCESS_DENIED`, servicio detenido). Genera consumo constante de CPU y spam de syscalls en máquinas donde el recurso nunca estará disponible.
+
+### [SUG-071] Detectar Regex::new(), std::env::var() o inicializaciones invariantes costosas dentro de bucles
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_LOOP_INVARIANT_EXPENSIVE_INIT` | **Contexto:** `JDK-Files / crates/rf-win (Rust)`
+- **Detalle / Propuesta:** Detecta construcciones costosas repetidas dentro de bucles (`Regex::new(...)`, `std::env::var(...)`, `serde_json::from_str` sobre constantes, `LoadLibraryW` sin cachear en `OnceLock`). Ejemplo visto en `jumplist.rs` (`std::env::var("SystemRoot")` por llamada) y watchers de red/archivos. Mejora propuesta: sugerir elevar fuera del bucle o cachear en `OnceLock` / `LazyLock`.
+
+### [SUG-072] Detectar silenciamiento/ocultación de subsistemas del SO sin verificación de listener activo ni restauración RAII
+- **Estado:** `DESCARTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `new_rule` | **Regla:** `RUST_OS_SUBSYSTEM_MUTE_WITHOUT_GUARD` | **Contexto:** `JDK-Files / crates/rf-app/src/dock/notif_banner.rs (Rust/WinRT)`
+- **Detalle / Propuesta:** Detecta código que silencia o toma control exclusivo de un subsistema del SO (`IQuietHoursSettings::SelectProfile`, ocultar `Shell_TrayWnd`, capturar hotkeys globales) sin una guarda previa verificando que el listener/reemplazo esté operativo (`access_ok` / `Allowed`) y sin restauración garantizada en `Drop` / panic hook. En JDK-Files, activar `PriorityOnly` antes de confirmar `UserNotificationListenerAccessStatus::Allowed` dejó las notificaciones de Windows mudas permanentemente.
+
+### [SUG-073] No confundir desreferencia (*ptr) con multiplicación (*) en RUST_FFI_UNCHECKED_SLICE_LEN_MUL y excluir #[cfg(test)] en COM_LEAK
+- **Estado:** `IMPLEMENTADA`
+- **Fecha:** 2026-12-25 22:14 | **Categoría:** `false_positive` | **Regla:** `RUST_FFI_UNCHECKED_SLICE_LEN_MUL` | **Contexto:** `JDK-Files / sysstatus/wifi.rs & pkgverbs.rs (Rust/FFI)`
+- **Detalle / Propuesta:** En `crates/rf-win/src/sysstatus/wifi.rs` líneas 227, 243 y 314, la regla `RUST_FFI_UNCHECKED_SLICE_LEN_MUL` disparó sobre `std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize)`. No existe ninguna multiplicación aritmética en el argumento de longitud: el carácter `*` detectado por el patrón es el operador unario de desreferencia `(*list)`. Además, `RUST_FFI_WIN32_COM_LEAK` en `pkgverbs.rs:707` reportó un `CoInitializeEx` dentro de un `#[test] #[ignore]` manual. Mejora propuesta: (1) distinguir `*` multiplicación binaria (`expr * expr`) de `(*ptr)` desreferencia unaria en el segundo argumento de `from_raw_parts`; (2) reducir severidad o ignorar `RUST_FFI_WIN32_COM_LEAK` dentro de bloques `#[cfg(test)]`.
+
