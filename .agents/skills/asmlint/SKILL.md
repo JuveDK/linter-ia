@@ -39,13 +39,21 @@ Esta habilidad audita proyectos completos o archivos individuales desde silicio 
 >    - `--strict-verify` para doble verificación ortogonal (`cargo clippy`, `go vet`, `tsc`, `oxlint`, `ruff`, `lean`, `zizmor`, `hadolint`, `shellcheck`).
 >    - `asmlint mutate` (`--mutate`, `--min-score`, `--max-mutants`, `--timeout`, `--test-cmd`) con restauración atómica RAII.
 >    - `--gate` para veredicto binario ultracompacto `GATE:PASS|...` / `GATE:FAIL|...`.
->    - `--changed` (`git status`), `--baseline` / `--write-baseline`, `--json` y `--sarif`.
+>    - `--changed` / `--changed-hunks`, `--baseline` / `--write-baseline`, `--json` y `--sarif`.
+> 8. **Coherencia Estructural Universal y Bóveda Local Trazable (`structural_engine` + `module_vault`)**:
+>    - **Anti-olvido**: `STRUCTURAL_ORPHAN_MODULE` (archivos no conectados al grafo `mod`/`import`), `AI_EMPTY_ERROR_HANDLER` (`Err(_) => {}`, `catch {}`, `except: pass`, `if err != nil {}` sin comentario), `AI_DUMMY_RETURN_STUB` (retornos dummy con TODO o `def ...: pass` en producción) y `RUST_TRIVIAL_SAFETY_COMMENT`.
+>    - **Mapa vivo y duplicados**: `asmlint map <dir> --lin` (foto compacta del presente sin historial), `STRUCTURAL_DUPLICATE_SYMBOL` (helpers libres duplicados entre archivos) y `asmlint module-deps <file> --lin` (cierre transitivo interno + dependencias externas + alertas de portabilidad).
+>    - **Fronteras en `.asmlint.toml`**: `frozen_files` (`STRUCTURAL_BOUNDARY_VIOLATION` en `--changed`) y `forbid_imports` (`STRUCTURAL_FORBIDDEN_IMPORT` entre capas).
+>    - **Bóveda trazable (`asmlint vault`)**: `export` (bloqueado si falla gate o sin tests salvo `--allow-untested`), `list`, `import` (escribe `.asmlint_modules.lock` con SHA-256) y `yank` (propaga `VAULT_MODULE_YANKED` en Security a todo proyecto que use la copia afectada).
 
 ## 🛠️ Herramientas MCP Disponibles
 
 1. **`asmlint_scan`**:
-   - Parámetros: `file_path`, `asm_code`, `format` (`'lin'`, `'json'`, `'sarif'`, `'text'`), `shm_sync`, `strict_verify`, `changed_only`, `baseline_path`, `write_baseline_path`, `freeze_contract`, `verify_contract_path`.
-2. **`asmlint_gate`**: veredicto binario `PASS`/`FAIL` (`file_path`, `format`, `changed_only`, `strict_verify`, `baseline_path`, `verify_contract_path`, `mutate`, `min_score`, `max_mutants`, `test_cmd`).
-3. **`asmlint_mutate`**: mutation testing quirúrgico (`file_path`, `format`, `changed_only`, `min_score`, `max_mutants`, `timeout_secs`, `test_cmd`).
-4. **`asmlint_fix`**, **`asmlint_simplify`**, **`asmlint_get_snippet`**, **`asmlint_list_snippets`**.
-5. **`asmlint_suggest`** *(herramienta MCP lazy)*: registra mejoras en [`SUGERENCIAS.md`](file:///d:/PROYECTOS%20IA/ATIGRAVITY-TOOLS/Linter-IA/SUGERENCIAS.md).
+   - Parámetros: `file_path`, `asm_code`, `format` (`'lin'`, `'json'`, `'sarif'`, `'text'`), `shm_sync`, `strict_verify`, `changed_only`, `changed_hunks`, `baseline_path`, `write_baseline_path`, `freeze_contract`, `verify_contract_path`.
+2. **`asmlint_gate`**: veredicto binario `PASS`/`FAIL` (`file_path`, `format`, `changed_only`, `changed_hunks`, `strict_verify`, `baseline_path`, `verify_contract_path`, `mutate`, `min_score`, `max_mutants`, `test_cmd`).
+3. **`asmlint_map`**: mapa estructural vivo del proyecto en formato LIN/JSON.
+4. **`asmlint_module_deps`**: análisis de cierre transitivo, dependencias externas, contrato público y portabilidad de un módulo.
+5. **`asmlint_vault`**: bóveda local trazable (`action: 'list' | 'export' | 'import' | 'yank'`).
+6. **`asmlint_mutate`**: mutation testing quirúrgico (`file_path`, `format`, `changed_only`, `min_score`, `max_mutants`, `timeout_secs`, `test_cmd`).
+7. **`asmlint_fix`**, **`asmlint_simplify`**, **`asmlint_get_snippet`**, **`asmlint_list_snippets`**.
+8. **`asmlint_suggest`** *(herramienta MCP lazy)*: registra mejoras en [`SUGERENCIAS.md`](file:///d:/PROYECTOS%20IA/ATIGRAVITY-TOOLS/Linter-IA/SUGERENCIAS.md).

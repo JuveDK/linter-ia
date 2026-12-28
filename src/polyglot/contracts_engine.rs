@@ -16,8 +16,10 @@ use crate::polyglot::data_engine::{DataKind, DataLinter};
 use crate::polyglot::diagnostic::{DiagnosticSeverity, UnifiedDiagnostic, offset_to_line_col};
 use crate::polyglot::go_engine::GoLinter;
 use crate::polyglot::js_engine::{ApiCallSite, ApiPayloadCall, DeclaredApiRoute, JsLinter};
+use crate::polyglot::module_vault::ModuleVault;
 use crate::polyglot::rust_engine::RustLinter;
 use crate::polyglot::security_engine::SecurityLinter;
+use crate::polyglot::structural_engine::StructuralEngine;
 use crate::polyglot::web_engine::WebLinter;
 use crate::polyglot::{LanguageKind, PolyglotDispatcher};
 use crate::rules::RuleEngine;
@@ -34,6 +36,10 @@ pub struct LockedRoute {
 pub struct LockedSymbol {
     pub lang: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,14 +86,24 @@ impl ProjectLinter {
         root_dir: &Path,
         allowed_paths: Option<&std::collections::HashSet<PathBuf>>,
     ) -> ProjectAuditReport {
-        let mut files = Vec::new();
-        collect_supported_files(root_dir, root_dir, &mut files);
+        let mut all_files = Vec::new();
+        collect_supported_files(root_dir, root_dir, &mut all_files);
+        let mut files = all_files.clone();
         if let Some(allowed) = allowed_paths {
             files.retain(|p| {
                 allowed.contains(&crate::output::reports::normalize_path_for_match(p))
             });
         }
         let mut report = Self::lint_file_list(&files, Some(root_dir));
+
+        // Bloques A/B/C: Coherencia estructural (huérfanos, duplicados, frozen_files, forbid_imports)
+        let structural_diags = StructuralEngine::audit_structure(root_dir, &all_files, allowed_paths);
+        report.diagnostics.extend(structural_diags);
+
+        // Bloque D: Auditoría automática de .asmlint_modules.lock contra la bóveda local (yanked/outdated/modified)
+        let vault_diags = ModuleVault::audit_project_lock(root_dir, None);
+        report.diagnostics.extend(vault_diags);
+
         // Si no está filtrado a subconjunto parcial, verificar lock congelado completo
         if allowed_paths.is_none() {
             let default_lock = root_dir.join(DEFAULT_CONTRACT_LOCK_FILE);
@@ -111,7 +127,7 @@ impl ProjectLinter {
     pub fn build_contract_lock(root_dir: &Path) -> ContractLockSnapshot {
         let mut files = Vec::new();
         collect_supported_files(root_dir, root_dir, &mut files);
-        build_contract_lock_from_files(&files)
+        build_contract_lock_from_files(root_dir, &files)
     }
 
     /// Verifica un directorio contra un snapshot de contrato congelado explícito.
@@ -129,12 +145,12 @@ impl ProjectLinter {
 
     fn verify_contract_lock_against_files(
         files: &[PathBuf],
-        _root_dir: &Path,
+        root_dir: &Path,
         lock_file_path: &Path,
         expected: &ContractLockSnapshot,
         diags: &mut Vec<UnifiedDiagnostic>,
     ) {
-        let actual = build_contract_lock_from_files(files);
+        let actual = build_contract_lock_from_files(root_dir, files);
 
         let actual_routes: HashSet<(&str, &str)> = actual
             .routes
@@ -192,6 +208,11 @@ impl ProjectLinter {
             .collect();
         for sym in &expected.public_symbols {
             if !actual_syms.contains(&(sym.lang.as_str(), sym.name.as_str())) {
+                let loc_hint = if sym.file.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (origen: `{}`)", sym.file)
+                };
                 diags.push(
                     UnifiedDiagnostic::new(
                         "contract",
@@ -200,8 +221,8 @@ impl ProjectLinter {
                         1,
                         1,
                         format!(
-                            "Símbolo público congelado `{}::{}` fue eliminado o renombrado.",
-                            sym.lang, sym.name
+                            "Símbolo público congelado `{}::{}`{} fue eliminado o renombrado.",
+                            sym.lang, sym.name, loc_hint
                         ),
                         DiagnosticSeverity::Error,
                     ),
@@ -999,7 +1020,131 @@ fn extract_rust_route_schema_bindings(
     bindings
 }
 
-fn build_contract_lock_from_files(files: &[PathBuf]) -> ContractLockSnapshot {
+fn extract_prefixed_ident<'a>(line: &'a str, prefixes: &[&str], allow_dollar: bool) -> Option<&'a str> {
+    for p in prefixes {
+        if let Some(rest) = line.strip_prefix(p) {
+            let sym = rest
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && !(allow_dollar && c == '$'))
+                .next()
+                .filter(|s| !s.is_empty());
+            if sym.is_some() {
+                return sym;
+            }
+        }
+    }
+    None
+}
+
+fn collect_rust_lock_items(
+    path: &Path,
+    content: &str,
+    rel_file: &str,
+    routes_set: &mut BTreeSet<LockedRoute>,
+    symbols_set: &mut BTreeSet<LockedSymbol>,
+) {
+    let (routes, _, _) = extract_rust_routes(path, content);
+    for r in routes {
+        routes_set.insert(LockedRoute { method: r.method, path: clean_route_tail(&r.raw_path) });
+    }
+    for l in content.lines() {
+        let t = l.trim();
+        if let Some(sym) = extract_prefixed_ident(t, &["pub fn ", "pub async fn "], false) {
+            symbols_set.insert(LockedSymbol {
+                lang: "rust".to_string(),
+                name: sym.to_string(),
+                file: rel_file.to_string(),
+                kind: "fn".to_string(),
+            });
+        }
+        if let Some(sym) = extract_prefixed_ident(t, &["pub struct ", "pub enum ", "pub trait "], false) {
+            symbols_set.insert(LockedSymbol {
+                lang: "rust".to_string(),
+                name: sym.to_string(),
+                file: rel_file.to_string(),
+                kind: "type".to_string(),
+            });
+        }
+    }
+}
+
+fn collect_go_lock_items(
+    path: &Path,
+    content: &str,
+    rel_file: &str,
+    routes_set: &mut BTreeSet<LockedRoute>,
+    symbols_set: &mut BTreeSet<LockedSymbol>,
+) {
+    let (routes, _, _) = extract_go_routes(path, content);
+    for r in routes {
+        routes_set.insert(LockedRoute { method: r.method, path: clean_route_tail(&r.raw_path) });
+    }
+    for l in content.lines() {
+        let t = l.trim();
+        for (prefix, kind) in [("func ", "fn"), ("type ", "type")] {
+            if let Some(sym) = extract_prefixed_ident(t, &[prefix], false)
+                && sym.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            {
+                symbols_set.insert(LockedSymbol {
+                    lang: "go".to_string(),
+                    name: sym.to_string(),
+                    file: rel_file.to_string(),
+                    kind: kind.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn collect_js_lock_items(
+    path: &Path,
+    content: &str,
+    rel_file: &str,
+    routes_set: &mut BTreeSet<LockedRoute>,
+    symbols_set: &mut BTreeSet<LockedSymbol>,
+) {
+    let js_out = JsLinter::analyze_full(path, content, None, 1, 1, false);
+    for r in js_out.declared_routes {
+        routes_set.insert(LockedRoute { method: r.method, path: clean_route_tail(&r.raw_path) });
+    }
+    for l in content.lines() {
+        let t = l.trim();
+        if let Some(sym) = extract_prefixed_ident(t, &["export async function ", "export function "], true) {
+            symbols_set.insert(LockedSymbol {
+                lang: "js".to_string(),
+                name: sym.to_string(),
+                file: rel_file.to_string(),
+                kind: "fn".to_string(),
+            });
+        }
+        if let Some(sym) = extract_prefixed_ident(t, &["export interface ", "export type ", "export class "], true) {
+            symbols_set.insert(LockedSymbol {
+                lang: "js".to_string(),
+                name: sym.to_string(),
+                file: rel_file.to_string(),
+                kind: "type".to_string(),
+            });
+        }
+    }
+}
+
+fn collect_lean_lock_items(content: &str, rel_file: &str, symbols_set: &mut BTreeSet<LockedSymbol>) {
+    for l in content.lines() {
+        let t = l.trim();
+        let rest = t.strip_prefix("theorem ").or_else(|| t.strip_prefix("def "));
+        if let Some(r) = rest
+            && let Some(sym) = r.split_whitespace().next().filter(|s| !s.is_empty())
+        {
+            symbols_set.insert(LockedSymbol {
+                lang: "lean".to_string(),
+                name: sym.to_string(),
+                file: rel_file.to_string(),
+                kind: "decl".to_string(),
+            });
+        }
+    }
+}
+
+fn build_contract_lock_from_files(root_dir: &Path, files: &[PathBuf]) -> ContractLockSnapshot {
     let mut routes_set: BTreeSet<LockedRoute> = BTreeSet::new();
     let mut bindings_set: BTreeSet<String> = BTreeSet::new();
     let mut symbols_set: BTreeSet<LockedSymbol> = BTreeSet::new();
@@ -1010,113 +1155,36 @@ fn build_contract_lock_from_files(files: &[PathBuf]) -> ContractLockSnapshot {
         };
         let lang = PolyglotDispatcher::detect_language(path, &raw);
         let content = String::from_utf8_lossy(&raw);
+        let rel_file = path
+            .strip_prefix(root_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
 
         match lang {
             LanguageKind::WranglerConfig => {
                 if let (_, Some(info)) = CfWorkerLinter::lint_wrangler_file(path, &content) {
-                    for b in info.bindings {
-                        bindings_set.insert(b);
-                    }
+                    bindings_set.extend(info.bindings);
                 }
             }
-            LanguageKind::Rust => {
-                let (routes, _, _) = extract_rust_routes(path, &content);
-                for r in routes {
-                    routes_set.insert(LockedRoute {
-                        method: r.method,
-                        path: clean_route_tail(&r.raw_path),
-                    });
-                }
-                for l in content.lines() {
-                    let t = l.trim();
-                    if let Some(rest) = t.strip_prefix("pub fn ").or_else(|| t.strip_prefix("pub async fn "))
-                        && let Some(sym) = rest
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                            .next()
-                            .filter(|s| !s.is_empty())
-                    {
-                        symbols_set.insert(LockedSymbol {
-                            lang: "rust".to_string(),
-                            name: sym.to_string(),
-                        });
-                    }
-                }
-            }
-            LanguageKind::Go => {
-                let (routes, _, _) = extract_go_routes(path, &content);
-                for r in routes {
-                    routes_set.insert(LockedRoute {
-                        method: r.method,
-                        path: clean_route_tail(&r.raw_path),
-                    });
-                }
-                for l in content.lines() {
-                    let t = l.trim();
-                    if let Some(rest) = t.strip_prefix("func ")
-                        && let Some(sym) = rest
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                            .next()
-                            .filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                    {
-                        symbols_set.insert(LockedSymbol {
-                            lang: "go".to_string(),
-                            name: sym.to_string(),
-                        });
-                    }
-                }
-            }
-            LanguageKind::JsTs => {
-                let js_out = JsLinter::analyze_full(path, &content, None, 1, 1, false);
-                for r in js_out.declared_routes {
-                    routes_set.insert(LockedRoute {
-                        method: r.method,
-                        path: clean_route_tail(&r.raw_path),
-                    });
-                }
-                for l in content.lines() {
-                    let t = l.trim();
-                    let rest = t
-                        .strip_prefix("export async function ")
-                        .or_else(|| t.strip_prefix("export function "));
-                    if let Some(r) = rest
-                        && let Some(sym) = r
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
-                            .next()
-                            .filter(|s| !s.is_empty())
-                    {
-                        symbols_set.insert(LockedSymbol {
-                            lang: "js".to_string(),
-                            name: sym.to_string(),
-                        });
-                    }
-                }
-            }
-            LanguageKind::Lean => {
-                for l in content.lines() {
-                    let t = l.trim();
-                    let rest = t
-                        .strip_prefix("theorem ")
-                        .or_else(|| t.strip_prefix("def "));
-                    if let Some(r) = rest
-                        && let Some(sym) = r.split_whitespace().next().filter(|s| !s.is_empty())
-                    {
-                        symbols_set.insert(LockedSymbol {
-                            lang: "lean".to_string(),
-                            name: sym.to_string(),
-                        });
-                    }
-                }
-            }
+            LanguageKind::Rust => collect_rust_lock_items(path, &content, &rel_file, &mut routes_set, &mut symbols_set),
+            LanguageKind::Go => collect_go_lock_items(path, &content, &rel_file, &mut routes_set, &mut symbols_set),
+            LanguageKind::JsTs => collect_js_lock_items(path, &content, &rel_file, &mut routes_set, &mut symbols_set),
+            LanguageKind::Lean => collect_lean_lock_items(&content, &rel_file, &mut symbols_set),
             _ => {}
         }
     }
 
     ContractLockSnapshot {
-        version: "1.0".to_string(),
+        version: "1.1".to_string(),
         routes: routes_set.into_iter().collect(),
         wrangler_bindings: bindings_set.into_iter().collect(),
         public_symbols: symbols_set.into_iter().collect(),
     }
+}
+
+pub fn collect_project_files_public(root: &Path, out: &mut Vec<PathBuf>) {
+    collect_supported_files(root, root, out);
 }
 
 fn collect_supported_files(current: &Path, root: &Path, out: &mut Vec<PathBuf>) {

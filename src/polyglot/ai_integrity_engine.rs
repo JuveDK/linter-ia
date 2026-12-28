@@ -33,6 +33,8 @@ impl AiIntegrityLinter {
             )
         {
             audit_taint_and_ai_footguns(path, content, lang, &mut diags);
+            audit_empty_error_handlers(path, content, lang, &mut diags);
+            audit_dummy_return_stubs(path, content, lang, &mut diags);
         }
 
         audit_weak_parity_tolerances(path, content, &mut diags);
@@ -1188,6 +1190,392 @@ fn has_exact_num_comparison(lower: &str, op: &str, literal: &str) -> bool {
         pos = after_op;
     }
     false
+}
+
+fn audit_empty_error_handlers(
+    path: &Path,
+    content: &str,
+    lang: LanguageKind,
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    let orig_lines: Vec<&str> = content.lines().collect();
+    match lang {
+        LanguageKind::Rust => audit_rust_empty_err_arms(path, content, &orig_lines, diags),
+        LanguageKind::JsTs => audit_js_empty_catch(path, &orig_lines, diags),
+        LanguageKind::Python => audit_python_empty_except(path, &orig_lines, diags),
+        LanguageKind::Go => audit_go_empty_if_err(path, &orig_lines, diags),
+        _ => {}
+    }
+}
+
+fn is_empty_rust_err_arm(trimmed: &str, orig_lines: &[&str], idx: usize) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let is_err_arm = compact.starts_with("Err(_)=>")
+        || compact.starts_with("Err(_e)=>")
+        || compact.starts_with("Err(_err)=>");
+    if !is_err_arm {
+        return false;
+    }
+    let is_inline_empty = compact.ends_with("=>{}")
+        || compact.ends_with("=>{},")
+        || compact.ends_with("=>(),")
+        || compact.ends_with("=>()");
+    let is_multiline_empty = compact.ends_with("=>{")
+        && orig_lines
+            .get(idx + 1)
+            .map(|l| l.trim())
+            .is_some_and(|n| n == "}" || n == "},");
+    (is_inline_empty || is_multiline_empty) && !has_justification_comment(orig_lines, idx)
+}
+
+fn audit_rust_empty_err_arms(
+    path: &Path,
+    content: &str,
+    orig_lines: &[&str],
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    let clean_lines = RustLinter::sanitize_rust_lines(content);
+    let mut cfg_test_depth: usize = 0;
+    let mut pending_cfg_test = false;
+    let mut depth: usize = 0;
+
+    for (idx, clean) in clean_lines.iter().enumerate() {
+        let trimmed = clean.trim();
+        if trimmed.contains("#[cfg(test)]") {
+            pending_cfg_test = true;
+        }
+        let opens = clean.bytes().filter(|&b| b == b'{').count();
+        let closes = clean.bytes().filter(|&b| b == b'}').count();
+        if pending_cfg_test && opens > 0 {
+            cfg_test_depth = depth + 1;
+            pending_cfg_test = false;
+        }
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if cfg_test_depth > 0 && depth < cfg_test_depth {
+            cfg_test_depth = 0;
+        }
+        if cfg_test_depth == 0 && is_empty_rust_err_arm(trimmed, orig_lines, idx) {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "rust",
+                    "AI_EMPTY_ERROR_HANDLER",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "Rama de error vacía (`Err(_) => {}` / `()`) traga fallos silenciosamente sin justificación.",
+                    DiagnosticSeverity::Warning,
+                )
+                .with_suggestion("Propague/registre el error o documente con un comentario por qué ignorarlo es seguro."),
+            );
+        }
+    }
+}
+
+fn audit_js_empty_catch(path: &Path, orig_lines: &[&str], diags: &mut Vec<UnifiedDiagnostic>) {
+    for (idx, line) in orig_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") || !trimmed.contains("catch") {
+            continue;
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(cpos) = compact.find("catch") else {
+            continue;
+        };
+        let tail = &compact[cpos + 5..];
+        let is_inline_empty = tail.starts_with("{}")
+            || (tail.starts_with('(') && tail.contains("){}"));
+        let is_multiline_empty = (tail.starts_with('{') && tail.ends_with('{')
+            || (tail.starts_with('(') && tail.ends_with("){")))
+            && orig_lines
+                .get(idx + 1)
+                .map(|l| l.trim())
+                .is_some_and(|n| n == "}");
+        if (is_inline_empty || is_multiline_empty) && !has_justification_comment(orig_lines, idx) {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "js",
+                    "AI_EMPTY_ERROR_HANDLER",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "Bloque `catch` vacío silencia excepciones en tiempo de ejecución sin justificación.",
+                    DiagnosticSeverity::Warning,
+                )
+                .with_suggestion("Registre/maneje el error o documente explícitamente por qué es seguro descartarlo."),
+            );
+        }
+    }
+}
+
+fn audit_python_empty_except(path: &Path, orig_lines: &[&str], diags: &mut Vec<UnifiedDiagnostic>) {
+    for (idx, line) in orig_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("except") || !trimmed.ends_with(':') {
+            continue;
+        }
+        if has_justification_comment(orig_lines, idx) {
+            continue;
+        }
+        let except_indent = line.len() - line.trim_start().len();
+        let mut next_i = idx + 1;
+        while next_i < orig_lines.len() && orig_lines[next_i].trim().is_empty() {
+            next_i += 1;
+        }
+        if let Some(body_line) = orig_lines.get(next_i) {
+            let body_indent = body_line.len() - body_line.trim_start().len();
+            let body_trim = body_line.trim();
+            if body_indent > except_indent
+                && (body_trim == "pass" || body_trim == "...")
+                && !body_line.contains('#')
+            {
+                diags.push(
+                    UnifiedDiagnostic::new(
+                        "python",
+                        "AI_EMPTY_ERROR_HANDLER",
+                        path,
+                        (idx + 1) as u32,
+                        1,
+                        "Bloque `except ...: pass` silencia excepciones sin registro ni comentario justificativo.",
+                        DiagnosticSeverity::Warning,
+                    )
+                    .with_suggestion("Capture una excepción específica y regístrela, o agregue un comentario explicando por qué se ignora."),
+                );
+            }
+        }
+    }
+}
+
+fn audit_go_empty_if_err(path: &Path, orig_lines: &[&str], diags: &mut Vec<UnifiedDiagnostic>) {
+    for (idx, line) in orig_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if !compact.starts_with("iferr!=nil{") {
+            continue;
+        }
+        let is_inline_empty = compact == "iferr!=nil{}";
+        let is_multiline_empty = compact == "iferr!=nil{"
+            && orig_lines
+                .get(idx + 1)
+                .map(|l| l.trim())
+                .is_some_and(|n| n == "}");
+        if (is_inline_empty || is_multiline_empty) && !has_justification_comment(orig_lines, idx) {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "go",
+                    "AI_EMPTY_ERROR_HANDLER",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "Bloque `if err != nil {}` vacío ignora el error sin manejo ni comentario.",
+                    DiagnosticSeverity::Warning,
+                )
+                .with_suggestion("Retorne o registre `err`, o documente explícitamente por qué es seguro continuar."),
+            );
+        }
+    }
+}
+
+fn has_stub_marker(s: &str) -> bool {
+    let up = s.to_ascii_uppercase();
+    up.contains("TODO") || up.contains("FIXME") || up.contains("STUB") || up.contains("PLACEHOLDER")
+}
+
+fn is_dummy_return_expr(trimmed: &str) -> bool {
+    let s = trimmed.trim_end_matches(';').trim();
+    matches!(
+        s,
+        "Ok(())"
+            | "return Ok(())"
+            | "Ok(Default::default())"
+            | "None"
+            | "return None"
+            | "vec![]"
+            | "Vec::new()"
+            | "return null"
+            | "return undefined"
+            | "return []"
+            | "return {}"
+            | "return nil"
+            | "return nil, nil"
+            | "pass"
+            | "..."
+    )
+}
+
+fn is_brace_body_dummy_stub(orig_lines: &[&str], idx: usize, body_lines: &[&str]) -> bool {
+    let prev_marker = idx > 0 && has_stub_marker(orig_lines[idx - 1]);
+    let body_has_marker = body_lines.iter().any(|l| has_stub_marker(l));
+    if !prev_marker && !body_has_marker {
+        return false;
+    }
+    let code_lines: Vec<&str> = body_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("/*") && !l.starts_with('*'))
+        .collect();
+    code_lines.is_empty() || (code_lines.len() == 1 && is_dummy_return_expr(code_lines[0]))
+}
+
+fn audit_dummy_return_stubs(
+    path: &Path,
+    content: &str,
+    lang: LanguageKind,
+    diags: &mut Vec<UnifiedDiagnostic>,
+) {
+    let orig_lines: Vec<&str> = content.lines().collect();
+    if lang == LanguageKind::Python {
+        audit_python_dummy_defs(path, &orig_lines, diags);
+        return;
+    }
+
+    let engine = match lang {
+        LanguageKind::Rust => "rust",
+        LanguageKind::JsTs => "js",
+        LanguageKind::Go => "go",
+        _ => return,
+    };
+
+    let mut in_cfg_test = false;
+    let mut cfg_depth = 0usize;
+    let mut depth = 0usize;
+    let mut idx = 0usize;
+
+    while idx < orig_lines.len() {
+        let trimmed = orig_lines[idx].trim();
+        if lang == LanguageKind::Rust && trimmed.contains("#[cfg(test)]") {
+            in_cfg_test = true;
+            cfg_depth = depth;
+        }
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if in_cfg_test && depth <= cfg_depth && closes > 0 {
+            in_cfg_test = false;
+        }
+
+        if !in_cfg_test
+            && is_fn_boundary(trimmed, lang)
+            && trimmed.contains('{')
+            && let Some((end_idx, body_lines)) = extract_short_brace_body(&orig_lines, idx, 6)
+        {
+            if is_brace_body_dummy_stub(&orig_lines, idx, &body_lines) {
+                diags.push(
+                    UnifiedDiagnostic::new(
+                        engine,
+                        "AI_DUMMY_RETURN_STUB",
+                        path,
+                        (idx + 1) as u32,
+                        1,
+                        "Función productiva marcada con TODO/FIXME/stub devuelve un valor dummy o cuerpo vacío.",
+                        DiagnosticSeverity::Warning,
+                    )
+                    .with_suggestion("Complete la implementación real antes de integrar o devuelva un error explícito."),
+                );
+            }
+            idx = end_idx + 1;
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+fn extract_short_brace_body<'a>(
+    lines: &'a [&'a str],
+    start_idx: usize,
+    max_span: usize,
+) -> Option<(usize, Vec<&'a str>)> {
+    let first = lines[start_idx];
+    let open_pos = first.find('{')?;
+    let after_open = &first[open_pos + 1..];
+    if let Some(close_rel) = after_open.find('}') {
+        let inner = after_open[..close_rel].trim();
+        let body = if inner.is_empty() { vec![] } else { vec![inner] };
+        return Some((start_idx, body));
+    }
+    let mut body = Vec::new();
+    let end_limit = (start_idx + max_span).min(lines.len());
+    for (j, line) in lines.iter().enumerate().take(end_limit).skip(start_idx + 1) {
+        let t = line.trim();
+        if t == "}" {
+            return Some((j, body));
+        }
+        if t.contains('{') {
+            return None;
+        }
+        body.push(*line);
+    }
+    None
+}
+
+fn python_def_is_dummy_body(orig_lines: &[&str], def_idx: usize, def_indent: usize) -> bool {
+    let mut found_stub_comment = def_idx > 0 && has_stub_marker(orig_lines[def_idx - 1]);
+    for (next_i, nl) in orig_lines.iter().enumerate().skip(def_idx + 1) {
+        let nt = nl.trim();
+        if nt.is_empty() {
+            continue;
+        }
+        if nt.starts_with('#') {
+            found_stub_comment |= has_stub_marker(nt);
+            continue;
+        }
+        let n_indent = nl.len() - nl.trim_start().len();
+        if n_indent <= def_indent {
+            return false;
+        }
+        let single_stmt = orig_lines
+            .get(next_i + 1)
+            .is_none_or(|al| al.trim().is_empty() || (al.len() - al.trim_start().len()) <= def_indent);
+        let bare_pass = single_stmt && (nt == "pass" || nt == "...") && !nl.contains('#');
+        let code_part = nt.split('#').next().unwrap_or(nt).trim();
+        let commented_dummy = single_stmt
+            && (found_stub_comment || has_stub_marker(nl))
+            && is_dummy_return_expr(code_part);
+        return bare_pass || commented_dummy;
+    }
+    false
+}
+
+fn audit_python_dummy_defs(path: &Path, orig_lines: &[&str], diags: &mut Vec<UnifiedDiagnostic>) {
+    let mut in_abstract = false;
+    for (idx, line) in orig_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if trimmed.starts_with("@abstractmethod")
+            || trimmed.contains("(Protocol):")
+            || trimmed.contains("(ABC):")
+        {
+            in_abstract = true;
+            continue;
+        }
+        let resets_abstract = indent == 0
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('@')
+            && !trimmed.starts_with("def ")
+            && !trimmed.starts_with("async def ");
+        if resets_abstract {
+            in_abstract = false;
+        }
+        let is_non_dunder_def = (trimmed.starts_with("def ") || trimmed.starts_with("async def "))
+            && !trimmed.starts_with("def __");
+        if !in_abstract && is_non_dunder_def && python_def_is_dummy_body(orig_lines, idx, indent) {
+            diags.push(
+                UnifiedDiagnostic::new(
+                    "python",
+                    "AI_DUMMY_RETURN_STUB",
+                    path,
+                    (idx + 1) as u32,
+                    1,
+                    "Función Python productiva con cuerpo dummy (`pass`/`...` o retorno placeholder con TODO).",
+                    DiagnosticSeverity::Warning,
+                )
+                .with_suggestion("Implemente la lógica real o marque la clase/método como `@abstractmethod` / `Protocol`."),
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -16,6 +16,8 @@ pub mod sql_shell_devops_engine;
 pub mod complexity_engine;
 pub mod cross_verify;
 pub mod mutation_engine;
+pub mod structural_engine;
+pub mod module_vault;
 
 use std::path::Path;
 use crate::polyglot::ai_integrity_engine::AiIntegrityLinter;

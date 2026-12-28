@@ -1,6 +1,15 @@
 use serde::Deserialize;
 use std::path::Path;
 
+/// Regla de frontera arquitectónica en `.asmlint.toml`: prohíbe que módulos en `from` importen `to`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ForbidImportRule {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Configuración opcional por repositorio leída desde `.asmlint.toml`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -21,6 +30,10 @@ pub struct AsmlintConfig {
     pub cold_path_files: Vec<String>,
     /// Rutas/globs a excluir del escaneo de directorios (ej. `["OBSOLETOS/**", "_backup*/**"]`).
     pub exclude_paths: Vec<String>,
+    /// Rutas/globs marcados como fronteras estables (bloquean ediciones en `--changed`/`--changed-hunks`/`--gate`).
+    pub frozen_files: Vec<String>,
+    /// Reglas de dirección de dependencias entre capas (ej. `from = "src/core/**"`, `to = "src/ui/**"`).
+    pub forbid_imports: Vec<ForbidImportRule>,
 }
 
 impl Default for AsmlintConfig {
@@ -34,31 +47,46 @@ impl Default for AsmlintConfig {
             hot_path_files: Vec::new(),
             cold_path_files: Vec::new(),
             exclude_paths: Vec::new(),
+            frozen_files: Vec::new(),
+            forbid_imports: Vec::new(),
         }
     }
 }
 
 impl AsmlintConfig {
-    /// SUG-040: Verifica si `path` (relativo a `root`) coincide con algún patrón en `exclude_paths`.
-    pub fn is_excluded(&self, path: &Path, root: &Path) -> bool {
-        if self.exclude_paths.is_empty() {
-            return false;
-        }
+    /// Verifica si una ruta coincide con un patrón glob relativo a `root`.
+    pub fn matches_glob_path(raw_pat: &str, path: &Path, root: &Path) -> bool {
         let rel = path.strip_prefix(root).unwrap_or(path);
         let rel_norm = rel.to_string_lossy().replace('\\', "/");
         let full_norm = path.to_string_lossy().replace('\\', "/");
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
-        self.exclude_paths.iter().any(|raw_pat| {
-            let p = raw_pat.replace('\\', "/");
-            let p_trim = p.trim_end_matches('/');
-            let dir_prefix = p_trim.strip_suffix("/**").unwrap_or(p_trim);
-            glob_match(p_trim, &rel_norm)
-                || glob_match(dir_prefix, &rel_norm)
-                || rel_norm.starts_with(&format!("{dir_prefix}/"))
-                || glob_match(&format!("*/{p_trim}"), &full_norm)
-                || (!dir_prefix.contains('/') && glob_match(dir_prefix, name))
-        })
+        let p = raw_pat.replace('\\', "/");
+        let p_trim = p.trim_end_matches('/');
+        let dir_prefix = p_trim.strip_suffix("/**").unwrap_or(p_trim);
+        glob_match(p_trim, &rel_norm)
+            || glob_match(dir_prefix, &rel_norm)
+            || rel_norm.starts_with(&format!("{dir_prefix}/"))
+            || glob_match(&format!("*/{p_trim}"), &full_norm)
+            || (!dir_prefix.contains('/') && glob_match(dir_prefix, name))
+    }
+
+    /// Verifica si `path` (relativo a `root`) está protegido en `frozen_files`.
+    pub fn is_frozen_file(&self, path: &Path, root: &Path) -> bool {
+        !self.frozen_files.is_empty()
+            && self
+                .frozen_files
+                .iter()
+                .any(|pat| Self::matches_glob_path(pat, path, root))
+    }
+
+    /// SUG-040: Verifica si `path` (relativo a `root`) coincide con algún patrón en `exclude_paths`.
+    pub fn is_excluded(&self, path: &Path, root: &Path) -> bool {
+        !self.exclude_paths.is_empty()
+            && self
+                .exclude_paths
+                .iter()
+                .any(|raw_pat| Self::matches_glob_path(raw_pat, path, root))
     }
     /// Verifica si `path` coincide con algún patrón en `cold_path_files` (soporte glob `*`).
     pub fn is_cold_path(&self, path: &Path) -> bool {

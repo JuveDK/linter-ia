@@ -254,6 +254,104 @@ TOOLS_DEFINITIONS = [
             },
             "required": ["title", "category", "description"]
         }
+    },
+    {
+        "name": "asmlint_map",
+        "description": "Genera el mapa estructural vivo del proyecto (módulos, tipos públicos, funciones, imports, módulos huérfanos y helpers duplicados) en formato ultracompacto LIN o JSON sin historial.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Ruta absoluta a la carpeta del proyecto."
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["lin", "json", "text"],
+                    "description": "Formato de salida: 'lin' (default, ultracompacto), 'json' o 'text'."
+                }
+            },
+            "required": ["file_path"]
+        }
+    },
+    {
+        "name": "asmlint_module_deps",
+        "description": "Calcula el cierre transitivo de archivos internos, dependencias externas exactas, contrato público, presencia de tests y alertas de portabilidad de un módulo antes de reutilizarlo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Ruta absoluta al archivo de entrada del módulo."
+                },
+                "root_path": {
+                    "type": "string",
+                    "description": "Ruta raíz opcional del proyecto (si se omite, se infiere automáticamente)."
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["lin", "json", "text"],
+                    "description": "Formato de salida: 'lin' (default), 'json' o 'text'."
+                }
+            },
+            "required": ["file_path"]
+        }
+    },
+    {
+        "name": "asmlint_vault",
+        "description": "Gestiona la bóveda local trazable de módulos certificados (`list`, `export`, `import`, `yank`) con compuerta de calidad, tests obligatorios, huella SHA-256 y propagación de alertas YANKED.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "export", "import", "yank"],
+                    "description": "Operación a ejecutar en la bóveda local."
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": "Para 'export': ruta al archivo de entrada del módulo."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Nombre del módulo (o 'nombre@version' en 'import'/'yank')."
+                },
+                "version": {
+                    "type": "string",
+                    "description": "Versión semántica para 'export' (default '1.0.0')."
+                },
+                "dest_dir": {
+                    "type": "string",
+                    "description": "Para 'import': carpeta destino donde instalar los archivos del módulo."
+                },
+                "root_path": {
+                    "type": "string",
+                    "description": "Ruta raíz opcional del proyecto origen/destino."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Para 'yank': motivo del retiro o bug detectado."
+                },
+                "allow_untested": {
+                    "type": "boolean",
+                    "description": "Para 'export': permite exportar sin tests marcándolo como 'experimental'."
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Para 'import': permite sobrescribir archivos existentes."
+                },
+                "vault_dir": {
+                    "type": "string",
+                    "description": "Ruta opcional personalizada de la bóveda (por defecto ~/.asmlint/vault)."
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["lin", "json", "text"],
+                    "description": "Formato de salida: 'lin' (default), 'json' o 'text'."
+                }
+            },
+            "required": ["action"]
+        }
     }
 ]
 
@@ -457,6 +555,79 @@ def _handle_mutate(arguments):
     return {"content": [{"type": "text", "text": out}]}
 
 
+def _handle_map(arguments):
+    file_path = arguments.get("file_path")
+    if not file_path:
+        return {"content": [{"type": "text", "text": "Error: 'file_path' es obligatorio para asmlint_map."}], "isError": True}
+    args = ["map", file_path]
+    fmt = arguments.get("format", "lin")
+    if fmt == "json":
+        args.append("--json")
+    elif fmt == "lin":
+        args.append("--lin")
+    out, _ = run_asmlint(args)
+    return {"content": [{"type": "text", "text": out}]}
+
+
+def _handle_module_deps(arguments):
+    file_path = arguments.get("file_path")
+    if not file_path:
+        return {"content": [{"type": "text", "text": "Error: 'file_path' es obligatorio para asmlint_module_deps."}], "isError": True}
+    args = ["module-deps", file_path]
+    if arguments.get("root_path"):
+        args.append(f"--root={arguments['root_path']}")
+    fmt = arguments.get("format", "lin")
+    if fmt == "json":
+        args.append("--json")
+    elif fmt == "lin":
+        args.append("--lin")
+    out, _ = run_asmlint(args)
+    return {"content": [{"type": "text", "text": out}]}
+
+
+def _build_vault_action_args(action, arguments):
+    if action == "list":
+        return ["vault", "list"], None
+    if action == "export":
+        if not arguments.get("file_path") or not arguments.get("name"):
+            return None, "Error: 'file_path' y 'name' son obligatorios para vault export."
+        args = ["vault", "export", arguments["file_path"], f"--as={arguments['name']}"]
+        if arguments.get("version"):
+            args.append(f"--version={arguments['version']}")
+        if arguments.get("allow_untested"):
+            args.append("--allow-untested")
+        return args, None
+    if action == "import":
+        if not arguments.get("name") or not arguments.get("dest_dir"):
+            return None, "Error: 'name' y 'dest_dir' son obligatorios para vault import."
+        args = ["vault", "import", arguments["name"], f"--to={arguments['dest_dir']}"]
+        if arguments.get("force"):
+            args.append("--force")
+        return args, None
+    if action == "yank":
+        if not arguments.get("name"):
+            return None, "Error: 'name' ('modulo@version') es obligatorio para vault yank."
+        args = ["vault", "yank", arguments["name"]]
+        if arguments.get("reason"):
+            args.append(f"--reason={arguments['reason']}")
+        return args, None
+    return None, "Error: 'action' debe ser list, export, import o yank."
+
+
+def _handle_vault(arguments):
+    args, err = _build_vault_action_args(arguments.get("action"), arguments)
+    if err:
+        return {"content": [{"type": "text", "text": err}], "isError": True}
+    for key, flag in (("root_path", "--root"), ("vault_dir", "--vault-dir")):
+        if arguments.get(key):
+            args.append(f"{flag}={arguments[key]}")
+    fmt_flag = {"json": "--json", "lin": "--lin"}.get(arguments.get("format", "lin"))
+    if fmt_flag:
+        args.append(fmt_flag)
+    out, _ = run_asmlint(args)
+    return {"content": [{"type": "text", "text": out}]}
+
+
 TOOL_HANDLERS = {
     "asmlint_scan": _handle_scan,
     "asmlint_fix": _handle_fix,
@@ -466,6 +637,9 @@ TOOL_HANDLERS = {
     "asmlint_gate": _handle_gate,
     "asmlint_mutate": _handle_mutate,
     "asmlint_suggest": _handle_suggest,
+    "asmlint_map": _handle_map,
+    "asmlint_module_deps": _handle_module_deps,
+    "asmlint_vault": _handle_vault,
 }
 
 

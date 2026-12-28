@@ -1,3 +1,5 @@
+mod cli_structural;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -193,6 +195,17 @@ fn parse_cli_options(args: &[String]) -> CliOptions {
     opts
 }
 
+fn is_project_level_structural_diag(code: &str) -> bool {
+    matches!(
+        code,
+        "CONTRACT_FROZEN_DRIFT"
+            | "STRUCTURAL_BOUNDARY_VIOLATION"
+            | "STRUCTURAL_ORPHAN_MODULE"
+            | "STRUCTURAL_FORBIDDEN_IMPORT"
+            | "VAULT_MODULE_YANKED"
+    )
+}
+
 fn resolve_base_dir(target: &Path) -> PathBuf {
     if target.is_dir() {
         target.to_path_buf()
@@ -221,6 +234,9 @@ fn main() {
         println!("                            [--freeze-contract [ruta]] [--verify-contract [ruta]]");
         println!("                            [--gate] [--mutate] [--min-score N] [--max-mutants N] [--timeout N] [--test-cmd CMD]");
         println!("  asmlint mutate <archivo | carpeta> [--changed] [--min-score N] [--max-mutants N] [--timeout N] [--test-cmd CMD] [--lin | --json]");
+        println!("  asmlint map <carpeta> [--lin | --json] | asmlint <carpeta> --map");
+        println!("  asmlint module-deps <archivo> [--root <carpeta>] [--lin | --json]");
+        println!("  asmlint vault <list | export | import | yank> ...");
         println!("  asmlint snippet <nombre_snippet>");
         println!("  asmlint list-snippets");
         println!("  asmlint --adversarial [--rounds N]");
@@ -322,6 +338,10 @@ fn main() {
 
         let mut runner = AdversarialRunner::with_options(rounds, url, model, key);
         runner.run_interactive_loop();
+        return;
+    }
+
+    if cli_structural::try_dispatch_structural_cli(&args) {
         return;
     }
 
@@ -486,13 +506,13 @@ fn main() {
         let cross_files = report.scanned_paths.clone();
         if let Some(ref hunks) = changed_hunks_map {
             report.diagnostics.retain(|d| {
-                d.code == "CONTRACT_FROZEN_DRIFT"
+                is_project_level_structural_diag(&d.code)
                     || line_in_changed_hunks(hunks, &d.file, d.line)
             });
         }
         if let Some(ref changed_set) = changed_paths_set {
             report.diagnostics.retain(|d| {
-                d.code == "CONTRACT_FROZEN_DRIFT"
+                is_project_level_structural_diag(&d.code)
                     || changed_set.contains(&normalize_path_for_match(&d.file))
             });
         }
@@ -503,13 +523,13 @@ fn main() {
             CrossVerifier::merge_deduplicated(&mut report.diagnostics, ortho);
             if let Some(ref hunks) = changed_hunks_map {
                 report.diagnostics.retain(|d| {
-                    d.code == "CONTRACT_FROZEN_DRIFT"
+                    is_project_level_structural_diag(&d.code)
                         || line_in_changed_hunks(hunks, &d.file, d.line)
                 });
             }
             if let Some(ref changed_set) = changed_paths_set {
                 report.diagnostics.retain(|d| {
-                    d.code == "CONTRACT_FROZEN_DRIFT"
+                    is_project_level_structural_diag(&d.code)
                         || changed_set.contains(&normalize_path_for_match(&d.file))
                 });
             }

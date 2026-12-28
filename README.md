@@ -120,6 +120,16 @@ asmlint . --strict-verify --lin
 # Veredicto binario PASS/FAIL para agentes autónomos (--gate)
 asmlint . --gate --changed --strict-verify
 
+# Mapa estructural vivo (módulos, tipos, funciones, huérfanos y duplicados)
+asmlint map . --lin
+asmlint module-deps src/mi_modulo.rs --lin
+
+# Bóveda local trazable de módulos certificados (export/list/import/yank)
+asmlint vault export src/mi_modulo.rs --as mi_modulo --version 1.0.0 --lin
+asmlint vault list --lin
+asmlint vault import mi_modulo --to ../otro_proyecto/src --lin
+asmlint vault yank mi_modulo@1.0.0 --reason "Bug corregido en 1.0.1" --lin
+
 # Mutation Testing quirúrgico en Rust nativo (con restauración atómica)
 asmlint mutate . --changed --min-score 80 --max-mutants 25 --lin
 
@@ -146,18 +156,23 @@ asmlint --adversarial [--rounds 10]
 
 ## 🛠️ Plugin MCP (`asmlint-plugin`)
 
-El servidor MCP (`plugin/asmlint_mcp_server.py`) expone 6 herramientas JSON-RPC 2.0:
+El servidor MCP (`plugin/asmlint_mcp_server.py`) expone 11 herramientas JSON-RPC 2.0:
 
 | Herramienta | Propósito |
 | :--- | :--- |
-| `asmlint_scan` | Escaneo universal (`file_path`, `asm_code`, `format`, `shm_sync`, `strict_verify`, `changed_only`, `baseline_path`, `write_baseline_path`, `freeze_contract`, `verify_contract_path`). |
-| `asmlint_gate` | Veredicto binario `PASS`/`FAIL` combinando scan + complejidad + contract lock + `--strict-verify` + `--mutate` opcional. |
+| `asmlint_scan` | Escaneo universal (`file_path`, `asm_code`, `format`, `shm_sync`, `strict_verify`, `changed_only`, `changed_hunks`, `baseline_path`, `write_baseline_path`, `freeze_contract`, `verify_contract_path`). |
+| `asmlint_gate` | Veredicto binario `PASS`/`FAIL` combinando scan + complejidad + contract lock + fronteras + `--strict-verify` + `--mutate` opcional. |
+| `asmlint_map` | Mapa estructural vivo del proyecto en LIN/JSON (módulos, tipos, funciones públicas, imports, módulos huérfanos y helpers duplicados). |
+| `asmlint_module_deps` | Cierre transitivo de archivos internos, dependencias externas exactas, contrato público, tests y alertas de portabilidad de un módulo. |
+| `asmlint_vault` | Bóveda local trazable de módulos certificados (`list`/`export`/`import`/`yank`) con tests obligatorios, SHA-256 y propagación de alertas `VAULT_MODULE_YANKED`. |
 | `asmlint_mutate` | Mutation testing quirúrgico sobre archivos productivos (o `--changed`) con restauración atómica y reporte de sobrevivientes. |
 | `asmlint_fix` | Autofix seguro de silicio (ASM) y saneamiento HTML/CSS. |
 | `asmlint_simplify` | Sugerencias de optimización peephole x86/x64. |
 | `asmlint_get_snippet` | Bloques canónicos ASM x64 certificados. |
 | `asmlint_list_snippets` | Catálogo de snippets disponibles. |
 | `asmlint_suggest` | Registra mejoras propuestas en [`SUGERENCIAS.md`](SUGERENCIAS.md). |
+
+> **Uso responsable de `asmlint vault` (anti-masificación de bugs):** La bóveda está pensada para piezas pequeñas, puras y bien probadas (parsers, utilidades IPC/red, helpers de OS). `export` exige pasar la compuerta estática y llevar tests unitarios (`certified`); `import` registra `.asmlint_modules.lock` con SHA-256 para detectar deriva local (`VAULT_MODULE_MODIFIED`) y propagar alertas críticas (`VAULT_MODULE_YANKED`) a todos los proyectos afectados si se descubre un defecto posterior.
 
 ---
 

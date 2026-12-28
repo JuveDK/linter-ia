@@ -220,32 +220,49 @@ impl RustLinter {
                 ).with_suggestion("Use un pool persistente lock-free basado en épocas (parallel_for) o mueva thread::scope fuera del bucle."));
             }
 
-            // Regla (SUG-076): Bloque unsafe sin documentación de invariantes (Warning en tests, Security bloqueante en prod)
+            // Regla (SUG-076 + Bloque C): Bloque unsafe sin documentación o con '// SAFETY:' trivial
             if trimmed.starts_with("unsafe {") || trimmed.starts_with("unsafe fn") {
-                let mut has_safety_doc = false;
+                let mut safety_text: Option<&str> = None;
                 if idx > 0 {
                     for prev_idx in (0..idx).rev().take(3) {
-                        if orig_lines[prev_idx].contains("SAFETY:") {
-                            has_safety_doc = true;
+                        if let Some(pos) = orig_lines[prev_idx].find("SAFETY:") {
+                            safety_text = Some(orig_lines[prev_idx][pos + "SAFETY:".len()..].trim());
                             break;
                         }
                     }
                 }
-                if !has_safety_doc {
-                    let sev = if in_test {
-                        DiagnosticSeverity::Warning
-                    } else {
-                        DiagnosticSeverity::Security
-                    };
-                    diags.push(UnifiedDiagnostic::new(
-                        "rust",
-                        "RUST_UNDOCUMENTED_UNSAFE",
-                        path,
-                        line_num,
-                        1,
-                        "Bloque 'unsafe' carece de comentario formal de contrato '// SAFETY:' que garantice los invariantes de memoria.",
-                        sev
-                    ).with_suggestion("Documente los invariantes de seguridad antes del bloque unsafe con '// SAFETY: ...'"));
+                match safety_text {
+                    None => {
+                        let sev = if in_test {
+                            DiagnosticSeverity::Warning
+                        } else {
+                            DiagnosticSeverity::Security
+                        };
+                        diags.push(UnifiedDiagnostic::new(
+                            "rust",
+                            "RUST_UNDOCUMENTED_UNSAFE",
+                            path,
+                            line_num,
+                            1,
+                            "Bloque 'unsafe' carece de comentario formal de contrato '// SAFETY:' que garantice los invariantes de memoria.",
+                            sev
+                        ).with_suggestion("Documente los invariantes de seguridad antes del bloque unsafe con '// SAFETY: ...'"));
+                    }
+                    Some(reason) if !in_test && is_trivial_safety_reason(reason) => {
+                        diags.push(UnifiedDiagnostic::new(
+                            "rust",
+                            "RUST_TRIVIAL_SAFETY_COMMENT",
+                            path,
+                            line_num,
+                            1,
+                            format!(
+                                "Comentario `// SAFETY: {}` es cosmético o vacío y no explica qué invariante real garantiza la seguridad de memoria.",
+                                reason
+                            ),
+                            DiagnosticSeverity::Warning
+                        ).with_suggestion("Especifique alineación, vigencia de punteros, aliasing o precondiciones ABI concretas."));
+                    }
+                    Some(_) => {}
                 }
             }
             // Regla Clippy 2025/2026: Slicing directo por bytes sobre strings con literal numérico (`&s[..10]`, `&title[0..50]`)
@@ -3180,4 +3197,37 @@ fn is_cheap_refcount_clone(trimmed: &str, content: &str) -> bool {
             || content.contains(&format!("{ident}: &{ty}"))
             || content.contains(&format!("{ident} = {ty}"))
     })
+}
+
+/// Bloque C: Detecta comentarios `// SAFETY:` vacíos o cosméticos sin invariante real.
+fn is_trivial_safety_reason(reason: &str) -> bool {
+    let cleaned = reason
+        .trim()
+        .trim_end_matches("*/")
+        .trim()
+        .to_ascii_lowercase();
+    let normalized = cleaned
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && !c.is_ascii_whitespace())
+        .trim();
+    if normalized.len() <= 3 {
+        return true;
+    }
+    matches!(
+        normalized,
+        "safe"
+            | "it is safe"
+            | "this is safe"
+            | "trust me"
+            | "it works"
+            | "fine"
+            | "valid"
+            | "todo"
+            | "fixme"
+            | "unsafe"
+            | "needed"
+            | "required"
+            | "placeholder"
+            | "known safe"
+            | "guaranteed safe"
+    )
 }
